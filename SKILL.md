@@ -1,6 +1,6 @@
 ---
 name: keep
-version: 0.163.6
+version: 0.163.7
 description: Reflective Memory
 homepage: https://github.com/generalbusiness-ai/keep
 runtime: python:3.12-slim

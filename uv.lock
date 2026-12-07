@@ -1256,7 +1256,7 @@ wheels = [
 
 [[package]]
 name = "keep-skill"
-version = "0.163.6"
+version = "0.163.7"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
