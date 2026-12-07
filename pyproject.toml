@@ -146,10 +146,9 @@ dependencies = [
     # Security floor: GHSA-6q48-6c7w-9gw2 removes the emSign root whose
     # intermediate CA keys were compromised. Pulled in via httpx/requests.
     "certifi>=2026.10.19",
-    # Security floor: CVE-2026-112907/112909/112910/112913/112915 and
-    # CVE-2026-112935/112936/112939/112940 (lock-path races, unsafe file
-    # handling and permissions) fixed by 4.2.1. Pulled in via huggingface-hub.
-    "filelock>=4.2.1",
+    # Security floor: 4.3.0 fixes lock handling and permission flaws,
+    # including CVE-2026-144349 and CVE-2026-144383. Pulled in via huggingface-hub.
+    "filelock>=4.3.0",
     # Security floor: CVE-2026-114603 (quadratic parsing of untrusted
     # tracestate headers) fixed in 1.45.1. Pulled in via chromadb.
     "opentelemetry-api>=1.45.1",
