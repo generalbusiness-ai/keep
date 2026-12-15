@@ -83,10 +83,31 @@ jobs:
           #   All three need an authenticated caller of the chromadb HTTP
           #   server, which keep never runs for the same reason as above.
           #   No upstream fix exists (all releases through 1.5.9 affected).
+          # CVE-2026-111182 (PYSEC-2026-4403) / CVE-2026-111189 (PYSEC-2026-4405)
+          #   / CVE-2026-120506 (PYSEC-2026-4406): orjson key-cache hash
+          #   collision and released-memoryview read in loads(), and a
+          #   nested-array buffer overrun in dumps(). Disclosed 2026-12-08..10
+          #   (Trail of Bits / OpenAI); the maintainer has not responded and
+          #   NO patched release exists (3.13.0, the latest, is affected, and
+          #   older versions are too, so there is nothing to bump to).
+          #   keep never imports orjson. It is only a transitive dependency of
+          #   chromadb and langsmith (langchain extra). chromadb calls
+          #   orjson.loads/dumps only in its HTTP server and HttpClient, and
+          #   keep uses only the embedded PersistentClient. langsmith uses it
+          #   to serialize trace data, and keep never enables LangSmith
+          #   tracing. No untrusted JSON reaches orjson in keep.
+          #   Trail of Bits publishes a drop-in fork, "meteorjson"; we are not
+          #   adopting it because keep does not use orjson directly and
+          #   [tool.uv] overrides do not reach users who pip-install keep-skill.
           # Re-check every ignore here before each release: drop it and
           #   raise the chromadb floor as soon as a fixed release ships.
+          #   For orjson, drop the three ignores once a patched orjson (or a
+          #   chromadb/langsmith release that drops orjson) is available.
           pip-audit -r /tmp/requirements.txt --disable-pip --desc \
             --ignore-vuln CVE-2026-45829 \
             --ignore-vuln CVE-2026-45830 \
             --ignore-vuln CVE-2026-45831 \
-            --ignore-vuln CVE-2026-45833
+            --ignore-vuln CVE-2026-45833 \
+            --ignore-vuln CVE-2026-111182 \
+            --ignore-vuln CVE-2026-111189 \
+            --ignore-vuln CVE-2026-120506
