@@ -1724,6 +1724,9 @@ class BackgroundProcessingMixin:
             # Inherit KEEP_VERBOSE so daemon logs at debug level when
             # the parent was started with -v / KEEP_VERBOSE=1.
             env = os.environ.copy()
+            # The child receives a resolved data path. Keep its original config too.
+            if self._config.config_dir:
+                env["KEEP_CONFIG"] = str(self._config.config_dir.resolve())
             if os.environ.get("KEEP_VERBOSE"):
                 env["KEEP_VERBOSE"] = "1"
 

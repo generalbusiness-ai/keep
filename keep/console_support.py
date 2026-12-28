@@ -2535,7 +2535,8 @@ def doctor(
     for pkg in pkg_names:
         try:
             mod = __import__(pkg)
-            pkg_versions[pkg] = getattr(mod, "__version__", getattr(mod, "version", "imported"))
+            # sqlite3.version identifies the deprecated Python wrapper.
+            pkg_versions[pkg] = mod.sqlite_version if pkg == "sqlite3" else getattr(mod, "__version__", "imported")
         except ImportError:
             pkg_versions[pkg] = "not installed"
     pkg_str = ", ".join(f"{k} {v}" for k, v in pkg_versions.items())

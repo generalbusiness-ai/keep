@@ -91,9 +91,27 @@ def resolve_config_dir(store_override: str | Path | None = None) -> Path:
     Returns:
         Path to the directory holding (or to hold) keep.toml.
     """
-    if store_override is not None and not os.environ.get("KEEP_CONFIG"):
-        return Path(store_override).resolve()
+    named = store_override or os.environ.get("KEEP_STORE_PATH")
+    if named and not os.environ.get("KEEP_CONFIG"):
+        return Path(named).expanduser().resolve()
     return get_config_dir()
+
+
+def resolve_store_path(override: str | Path | None = None) -> Path:
+    """Resolve the data directory without loading providers or creating configs."""
+    import tomllib
+
+    named = override or os.environ.get("KEEP_STORE_PATH")
+    if named:
+        return Path(named).expanduser().resolve()
+    config_dir = resolve_config_dir()
+    try:
+        with (config_dir / "keep.toml").open("rb") as fp:
+            configured = tomllib.load(fp).get("store", {}).get("path")
+    except FileNotFoundError:
+        configured = None
+    # Never switch databases on a malformed or unreadable config.
+    return Path(configured).expanduser().resolve() if configured else config_dir.resolve()
 
 
 def find_misplaced_notes(store_path: Path, configured_path: Path) -> Optional[Path]:
@@ -176,13 +194,14 @@ def get_default_store_path(config: Optional[StoreConfig] = None) -> Path:
     # Check environment variable first
     env_path = os.environ.get("KEEP_STORE_PATH")
     if env_path:
-        return Path(env_path).resolve()
+        return Path(env_path).expanduser().resolve()
 
     # Check config for explicit store.path
     if config and config.store_path:
         return Path(config.store_path).expanduser().resolve()
 
-    # Default: config directory is also the store
+    if config and config.config_dir:
+        return config.config_dir.resolve()
     return get_config_dir()
 
 

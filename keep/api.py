@@ -252,7 +252,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             # Resolve config and store paths from filesystem.
             self._config = load_or_create_config(resolve_config_dir(store_path))
             if store_path is not None:
-                self._store_path = Path(store_path).resolve()
+                self._store_path = Path(store_path).expanduser().resolve()
             else:
                 self._store_path = get_default_store_path(self._config)
 
@@ -301,6 +301,8 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         self._ops_log_handler = configure_ops_log(self._store_path)
 
         # --- Storage backends (injected or factory-created) ---
+        self._work_queue = None
+        self._work_queue_lock = threading.Lock()
         if doc_store is not None and vector_store is not None:
             # Fully injected (tests, custom setups)
             self._document_store = doc_store
@@ -435,9 +437,6 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             except Exception as e:
                 logger.warning("Failed to initialize PlannerStatsStore: %s", e)
 
-        # Direct work queue (replaces FlowEngine for background tasks).
-        self._work_queue = None
-        self._work_queue_lock = threading.Lock()
         self._write_context_by_id: dict[str, dict[str, Any]] = {}
         self._write_context_lock = threading.Lock()
 

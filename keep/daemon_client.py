@@ -1,6 +1,6 @@
 """Shared daemon HTTP client — used by thin_cli and mcp.
 
-Stdlib-only (no typer, no keep internals). Provides daemon discovery,
+Uses stdlib-only path helpers. Provides daemon discovery,
 auto-start, health check, and HTTP request with retry.
 """
 
@@ -14,6 +14,7 @@ import sys
 import time
 from pathlib import Path
 
+from .paths import resolve_config_dir, resolve_store_path
 from .const import (
     DAEMON_PORT,
     DAEMON_PORT_FILE,
@@ -49,11 +50,7 @@ def http_request(
     method: str, port: int, path: str,
     body: dict | None = None, timeout: int = 30,
 ) -> tuple[int, dict]:
-    """Make an HTTP request to the daemon. Returns (status, json_body).
-
-    Retries once on transient connection errors (daemon may be busy with
-    initial setup when the first request arrives).
-    """
+    """Send once. Only the discovery layer decides when a retry is safe."""
     headers: dict[str, str] = {}
     if _auth_token:
         headers["Authorization"] = f"Bearer {_auth_token}"
@@ -69,38 +66,13 @@ def http_request(
         headers["Content-Type"] = "application/json"
         headers["Content-Length"] = str(len(data))
 
-    last_exc: Exception | None = None
-    for attempt in range(2):
-        try:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
-            conn.request(method, path, data, headers)
-            resp = conn.getresponse()
-            result = json.loads(resp.read())
-            status = resp.status
-            conn.close()
-            if status == 401 and attempt == 0:
-                # Token may be stale (daemon restarted). Re-read and retry.
-                _load_token(force=True)
-                if _auth_token:
-                    headers["Authorization"] = f"Bearer {_auth_token}"
-                continue
-            return status, result
-        except (ConnectionError, TimeoutError, http.client.RemoteDisconnected, OSError) as exc:
-            last_exc = exc
-            try:
-                conn.close()
-            except Exception:
-                logger.debug("Failed to close daemon HTTP connection after error", exc_info=True)
-            logger.debug(
-                "Daemon request attempt %d failed for %s %s",
-                attempt + 1,
-                method,
-                path,
-                exc_info=True,
-            )
-            if attempt == 0:
-                time.sleep(0.2)
-    raise last_exc  # type: ignore[misc]
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request(method, path, data, headers)
+        resp = conn.getresponse()
+        return resp.status, json.loads(resp.read())
+    finally:
+        conn.close()
 
 
 def http_request_with_discovery_retry(
@@ -112,41 +84,23 @@ def http_request_with_discovery_retry(
     store_override: str | None = None,
     timeout: int = 30,
 ) -> tuple[int, dict]:
-    """Make a daemon request, re-resolving the port once on connection loss.
+    """Retry a refused connection, rejected token or safe read once.
 
-    A daemon can exit between discovery and the first real request. Re-reading
-    discovery files lets CLI/MCP callers survive that restart without
-    duplicating socket-retry policy.
+    A write may have committed before the socket closed. In particular,
+    POST /v1/flow can move a note or revert its current version.
     """
     try:
-        return http_request(method, port, path, body, timeout=timeout)
-    except (ConnectionError, TimeoutError, http.client.RemoteDisconnected, OSError):
-        retry_port = get_port(store_override)
-        return http_request(method, retry_port, path, body, timeout=timeout)
-
-
-def resolve_store_path(override: str | None = None) -> Path:
-    """Resolve store path from override, env, or config. Stdlib only."""
-    effective = override or os.environ.get("KEEP_STORE_PATH")
-    if effective:
-        return Path(effective).resolve()
-    config_dir = (
-        Path(os.environ["KEEP_CONFIG"])
-        if os.environ.get("KEEP_CONFIG")
-        else Path.home() / ".keep"
-    )
-    config_file = config_dir / "keep.toml"
-    if config_file.exists():
-        try:
-            import tomllib
-            with open(config_file, "rb") as f:
-                data = tomllib.load(f)
-            val = data.get("store", {}).get("path")
-            if val:
-                return Path(val).expanduser().resolve()
-        except Exception:
-            logger.debug("Failed to read store path from %s", config_file, exc_info=True)
-    return config_dir.resolve()
+        status, result = http_request(method, port, path, body, timeout=timeout)
+        if status != 401:
+            return status, result
+        # Authentication failed before dispatch. Refresh the correct store.
+        _load_token(store_override, force=True)
+    except (OSError, http.client.HTTPException) as exc:
+        if method.upper() not in {"GET", "HEAD", "OPTIONS"} and not isinstance(exc, ConnectionRefusedError):
+            exc.add_note("The write outcome is unknown. Check the note before retrying.")
+            raise
+    retry_port = get_port(store_override)
+    return http_request(method, retry_port, path, body, timeout=timeout)
 
 
 _warnings_shown: bool = False
@@ -250,7 +204,7 @@ def stop_daemon(store_path: Path | str, *, timeout: float = 5.0, force: bool = F
     return False
 
 
-def start_daemon(store_path: Path) -> None:
+def start_daemon(store_path: Path, *, config_dir: Path | None = None) -> None:
     """Spawn daemon process."""
     cmd = [sys.executable, "-m", "keep.daemon", "--store", str(store_path)]
     log_path = store_path / OPS_LOG_FILE
@@ -261,6 +215,8 @@ def start_daemon(store_path: Path) -> None:
             kwargs["start_new_session"] = True
         else:
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        if config_dir is not None:
+            kwargs["env"] = dict(os.environ, KEEP_CONFIG=str(config_dir))
         subprocess.Popen(cmd, **kwargs)
 
 
@@ -290,7 +246,13 @@ def get_port(store_override: str | None = None) -> int:
     _auth_token = ""  # clear stale token
     _auth_token_store = ""
     print("Starting daemon...", file=sys.stderr)
-    start_daemon(store_path)
+    config_dir = resolve_config_dir(store_override)
+    # When a project redirects store.path, --store alone loses that project's
+    # settings. An explicit KEEP_CONFIG is already inherited by the child.
+    if config_dir != store_path and not os.environ.get("KEEP_CONFIG"):
+        start_daemon(store_path, config_dir=config_dir)
+    else:
+        start_daemon(store_path)
 
     # Poll for readiness.  Check both the old port (daemon may recover)
     # and any new port file written by a replacement daemon.

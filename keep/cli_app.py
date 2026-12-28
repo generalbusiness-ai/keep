@@ -1325,8 +1325,9 @@ def default(
     _global_json = json_output
     _global_ids = ids_only
     _global_full = full_output
-    if store is not None:
-        _global_store = store
+    _global_store = store
+    # A host can invoke the CLI in several project directories in one process.
+    _invalidate_cli_remote_cache()
     if ctx.invoked_subcommand is None:
         # No subcommand → show "now"
         port = _get_port()
@@ -2566,7 +2567,7 @@ def _daemon_command_impl(
         _daemon_client.get_port(_global_store)
         return
 
-    kp = _api.Keeper(store_path=_resolved_store_path())
+    kp = _api.Keeper(store_path=_resolved_store_path() if _global_store else None)
 
     if daemon:
         _console_support.run_pending_daemon(
@@ -3250,7 +3251,7 @@ def data_import(
         )
         return
 
-    kp = _api.Keeper(store_path=_resolved_store_path())
+    kp = _api.Keeper(store_path=_resolved_store_path() if _global_store else None)
     try:
         if import_format == "json":
             if mode != "replace":

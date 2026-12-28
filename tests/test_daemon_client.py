@@ -228,7 +228,7 @@ class TestHttpRequestWithDiscoveryRetry:
         def fake_http_request(method, port, path, body=None, timeout=30):
             calls.append((method, port, path, body, timeout))
             if len(calls) == 1:
-                raise ConnectionError("stale port")
+                raise ConnectionRefusedError("stale port")
             return 200, {"ok": True}
 
         with (
