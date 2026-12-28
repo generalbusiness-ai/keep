@@ -134,6 +134,18 @@ api_key = "kn_live_..."
 project = "my-project"   # optional
 ```
 
+keep reads `[remote]` from the [config directory](#config-file-location). If you
+set `KEEP_CONFIG`, that directory's `[remote]` section decides where notes go,
+even when you name a store with `--store` or `KEEP_STORE_PATH`:
+
+- If it has a `[remote]` section, notes go to that hosted account and the local
+  store isn't used.
+- If it doesn't, notes stay in the local store, even if the store has its own
+  `keep.toml` with a `[remote]` section.
+
+To use only local stores and models, whatever the config says, set
+`KEEP_LOCAL_ONLY=1`.
+
 When a `[remote]` section contains an `api_key`, keep writes the config file
 with `0600` permissions so other users on the system can't read the secret.
 
@@ -324,6 +336,7 @@ Auto-detected if `mlx-vlm` or `mlx-whisper` is installed, or if Ollama has a vis
 ```bash
 KEEP_STORE_PATH=/path/to/store       # Override store location
 KEEP_CONFIG=/path/to/.keep           # Override config directory
+KEEP_LOCAL_ONLY=1                    # Use only local stores and models; ignore hosted and API providers
 KEEP_TAG_PROJECT=myapp               # Auto-apply tags (any KEEP_TAG_* variable)
 KEEP_VERBOSE=1                       # Debug logging to stderr
 OLLAMA_HOST=http://localhost:11434   # Ollama server URL (auto-detected)
@@ -376,6 +389,8 @@ keep doctor                           # Check providers, store, integrations
 keep --store /other/directory data export misplaced-notes.json
 keep --store /your/store data import misplaced-notes.json
 ```
+
+If your config has a `[remote]` section, put `KEEP_LOCAL_ONLY=1` before both commands. Otherwise the import uploads the notes to the hosted service instead of copying them into your store.
 
 The import keeps the notes already in your store. keep doesn't copy the notes for you, because the other directory may be a separate store that you use on purpose. If it is, check the exported file for notes that don't belong before you import it.
 

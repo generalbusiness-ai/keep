@@ -973,6 +973,7 @@ def test_remote_edit_system_note_surfaces_admin_permission_error(tmp_path, monke
         assert check is True
         Path(command[1]).write_text("custom prompt", encoding="utf-8")
 
+    monkeypatch.setenv("KEEP_CONFIG", str(store))
     monkeypatch.delenv("KEEP_LOCAL_ONLY", raising=False)
     monkeypatch.delenv("KEEPNOTES_API_KEY", raising=False)
     monkeypatch.setattr(cli_app, "_get_remote_keeper", lambda: remote)
@@ -1294,6 +1295,7 @@ class TestPutDirectory:
         source.write_text("hosted file body", encoding="utf-8")
         calls: list[tuple[str, str, dict | None]] = []
         self._fake_remote_keeper(monkeypatch, calls)
+        monkeypatch.setenv("KEEP_CONFIG", str(store))
         monkeypatch.delenv("KEEP_LOCAL_ONLY", raising=False)
         monkeypatch.delenv("KEEPNOTES_API_KEY", raising=False)
         monkeypatch.setattr(cli_app, "_global_store", None)
@@ -1330,6 +1332,7 @@ class TestPutDirectory:
         source.write_text("hosted file body", encoding="utf-8")
         calls: list[tuple[str, str, dict | None]] = []
         self._fake_remote_keeper(monkeypatch, calls)
+        monkeypatch.setenv("KEEP_CONFIG", str(store))
         monkeypatch.delenv("KEEP_LOCAL_ONLY", raising=False)
         monkeypatch.delenv("KEEPNOTES_API_KEY", raising=False)
         monkeypatch.setattr(cli_app, "_global_store", None)
@@ -1370,6 +1373,7 @@ class TestPutDirectory:
         (root / "nested" / "b.md").write_text("bravo", encoding="utf-8")
         calls: list[tuple[str, str, dict | None]] = []
         self._fake_remote_keeper(monkeypatch, calls)
+        monkeypatch.setenv("KEEP_CONFIG", str(store))
         monkeypatch.delenv("KEEP_LOCAL_ONLY", raising=False)
         monkeypatch.delenv("KEEPNOTES_API_KEY", raising=False)
         monkeypatch.setattr(cli_app, "_global_store", None)
@@ -1408,6 +1412,7 @@ class TestPutDirectory:
         self._write_remote_config(store)
         calls: list[tuple[str, str, dict | None]] = []
         self._fake_remote_keeper(monkeypatch, calls)
+        monkeypatch.setenv("KEEP_CONFIG", str(store))
         monkeypatch.delenv("KEEP_LOCAL_ONLY", raising=False)
         monkeypatch.delenv("KEEPNOTES_API_KEY", raising=False)
         monkeypatch.setattr(cli_app, "_global_store", None)
@@ -1487,6 +1492,7 @@ class TestPutDirectory:
         source.write_text("body", encoding="utf-8")
         calls: list[tuple[str, str, dict | None]] = []
         self._fake_remote_keeper(monkeypatch, calls)
+        monkeypatch.setenv("KEEP_CONFIG", str(store))
         monkeypatch.delenv("KEEP_LOCAL_ONLY", raising=False)
         monkeypatch.delenv("KEEPNOTES_API_KEY", raising=False)
         monkeypatch.setattr(cli_app, "_global_store", None)
@@ -1516,6 +1522,7 @@ class TestPutDirectory:
             calls.append((method, path, body))
             return 202, {"id": "doc-1", "status": "queued"}
 
+        monkeypatch.setenv("KEEP_CONFIG", str(store))
         monkeypatch.delenv("KEEP_LOCAL_ONLY", raising=False)
         monkeypatch.delenv("KEEPNOTES_API_KEY", raising=False)
         monkeypatch.setattr(cli_app, "_global_store", None)
@@ -1561,6 +1568,7 @@ class TestPutDirectory:
                     )
                 ]
 
+        monkeypatch.setenv("KEEP_CONFIG", str(store))
         monkeypatch.delenv("KEEP_LOCAL_ONLY", raising=False)
         monkeypatch.delenv("KEEPNOTES_API_KEY", raising=False)
         monkeypatch.setattr(cli_app, "_global_store", None)

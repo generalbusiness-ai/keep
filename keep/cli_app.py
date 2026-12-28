@@ -62,7 +62,7 @@ from .ignore import merge_excludes, parse_ignore_patterns
 from . import markdown_export as _markdown_export
 from .markdown_import import count_markdown_import_files
 from .markdown_mirrors import run_markdown_export_once
-from .paths import get_config_dir, get_default_store_path, resolve_config_dir
+from .paths import get_default_store_path, resolve_config_dir
 from .remote import RemoteKeeper, resolve_remote_config
 from .setup_wizard import run_wizard
 from .state_doc_runtime import FlowResult
@@ -122,12 +122,6 @@ def _is_remote_port(port: int) -> bool:
     return port == _REMOTE_PORT
 
 
-def _remote_config_dir() -> Path:
-    if _global_store:
-        return _resolved_store_path()
-    return get_config_dir()
-
-
 def _invalidate_cli_remote_cache() -> None:
     """Force the next _load_cli_remote() call to re-read keep.toml."""
     global _cli_remote_cache_key, _cli_remote_cache_value
@@ -174,7 +168,7 @@ def _compute_cli_remote() -> tuple[RemoteConfig, StoreConfig] | None:
     where to load the TOML from and how to align the persist/from-env flags
     on the resulting StoreConfig.
     """
-    config_dir = _remote_config_dir()
+    config_dir = _config_dir_for_store()
     config: StoreConfig | None = None
     try:
         config = load_config(config_dir)
@@ -1038,8 +1032,9 @@ def _resolved_store_path() -> Path:
 def _config_dir_for_store() -> Path:
     """Return the config directory for commands that read local settings.
 
-    Must match what the daemon's Keeper uses for the same store, or commands
-    would read and write settings that never take effect.
+    Must match what the daemon's Keeper and the MCP server use for the same
+    store. Otherwise commands would read and write settings that never take
+    effect, or disagree about whether notes go to the hosted service.
     """
     return resolve_config_dir(_resolved_store_path() if _global_store else None)
 

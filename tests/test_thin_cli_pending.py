@@ -124,6 +124,7 @@ def test_pending_does_not_open_local_store_when_remote_configured(tmp_path, monk
     store.mkdir()
     _write_remote_store_config(store)
 
+    monkeypatch.setenv("KEEP_CONFIG", str(store))
     monkeypatch.delenv("KEEP_LOCAL_ONLY", raising=False)
     monkeypatch.delenv("KEEPNOTES_API_KEY", raising=False)
     monkeypatch.setattr(cli_app, "_global_store", None)
@@ -154,6 +155,7 @@ def test_daemon_runs_local_services_when_remote_configured(tmp_path, monkeypatch
     store.mkdir()
     _write_remote_store_config(store)
 
+    monkeypatch.setenv("KEEP_CONFIG", str(store))
     monkeypatch.delenv("KEEP_LOCAL_ONLY", raising=False)
     monkeypatch.delenv("KEEPNOTES_API_KEY", raising=False)
     monkeypatch.setattr(cli_app, "_global_store", None)
@@ -188,6 +190,7 @@ def test_reset_system_docs_targets_local_daemon_even_when_remote_configured(
     store.mkdir()
     _write_remote_store_config(store)
 
+    monkeypatch.setenv("KEEP_CONFIG", str(store))
     monkeypatch.delenv("KEEP_LOCAL_ONLY", raising=False)
     monkeypatch.delenv("KEEPNOTES_API_KEY", raising=False)
     monkeypatch.setattr(cli_app, "_global_store", None)
@@ -226,6 +229,7 @@ def test_load_cli_remote_is_cached_across_calls(tmp_path, monkeypatch):
     store.mkdir()
     _write_remote_store_config(store)
 
+    monkeypatch.setenv("KEEP_CONFIG", str(store))
     monkeypatch.delenv("KEEP_LOCAL_ONLY", raising=False)
     monkeypatch.delenv("KEEPNOTES_API_KEY", raising=False)
     monkeypatch.setattr(cli_app, "_global_store", store.resolve())

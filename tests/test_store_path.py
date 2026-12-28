@@ -6,7 +6,10 @@ because the bug they guard against was the storage factory and the Keeper
 disagreeing about the directory: logs went to one place and notes to another.
 """
 
+import json
 import logging
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -151,6 +154,86 @@ def test_cli_settings_come_from_the_config_the_store_uses(dirs, monkeypatch):
     assert not (dirs["store"] / "keep.toml").exists()
 
 
+@pytest.fixture
+def hosted():
+    """A stand-in hosted service that records who sent what, and refuses it."""
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            requests.append((self.headers.get("Authorization"), body.decode()))
+            reply = json.dumps({"detail": "refused by test"}).encode()
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        do_GET = do_POST
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}", requests
+    server.shutdown()
+    server.server_close()
+
+
+# (is KEEP_CONFIG set, directories with a [remote] section, KEEP_LOCAL_ONLY) -> account
+ROUTING = [
+    pytest.param(True, ["conf"], False, "conf", id="config-account-applies-to-named-store"),
+    pytest.param(True, ["store"], False, None, id="store-account-ignored-when-config-is-set"),
+    pytest.param(True, ["conf", "store"], False, "conf", id="config-account-beats-store-account"),
+    pytest.param(False, ["store"], False, "store", id="store-account-without-KEEP_CONFIG"),
+    pytest.param(True, ["conf"], True, None, id="local-only-beats-any-account"),
+]
+
+
+@pytest.mark.parametrize("config_set, accounts, local_only, expected", ROUTING)
+def test_where_a_note_for_a_named_store_is_sent(
+    dirs, monkeypatch, hosted, config_set, accounts, local_only, expected,
+):
+    """The CLI and MCP server agree on which account, if any, gets a note."""
+    from keep import cli_app, mcp
+
+    url, requests = hosted
+    for name in ("conf", "store"):
+        _write_config(dirs[name])
+        if name in accounts:
+            with open(dirs[name] / "keep.toml", "a") as f:
+                f.write(f'\n[remote]\napi_url = "{url}"\napi_key = "key-of-{name}"\n')
+    if config_set:
+        monkeypatch.setenv("KEEP_CONFIG", str(dirs["conf"]))
+    if not local_only:
+        monkeypatch.delenv("KEEP_LOCAL_ONLY")
+    local = []
+
+    def local_daemon(store):
+        local.append(store)
+        raise SystemExit(3)
+
+    monkeypatch.setattr(cli_app, "_daemon_get_port", local_daemon)
+
+    CliRunner().invoke(cli_app.app, ["--store", str(dirs["store"]), "put", "a private note"])
+
+    # `keep --store PATH mcp` hands the store to the server this way.
+    monkeypatch.setenv("KEEP_STORE_PATH", str(dirs["store"]))
+    mcp_remote, _ = mcp._load_remote_config()
+
+    if expected is None:
+        assert requests == []
+        assert local
+        assert mcp_remote is None
+    else:
+        assert {auth for auth, _ in requests} == {f"Bearer key-of-{expected}"}
+        assert "a private note" in requests[0][1]
+        assert local == []
+        assert mcp_remote.api_key == f"key-of-{expected}"
+
+
 class TestMisplacedNotes:
     """Stores that 0.163.8 or earlier split across two directories."""
 
@@ -214,8 +297,26 @@ class TestMisplacedNotes:
         assert "Misplaced notes" in result.output
         assert f"--store {split['conf']} data export" in result.output
         assert f"--store {split['store']} data import" in result.output
+        assert "KEEP_LOCAL_ONLY" not in result.output
         # Doctor reads the config that the store really uses.
         assert not (split["store"] / "keep.toml").exists()
+
+    def test_doctor_recovery_stays_local_with_a_hosted_account(self, split, monkeypatch, hosted):
+        """Doctor offers a local copy, so its commands must not upload notes."""
+        from keep.cli_app import app
+
+        url, _ = hosted
+        with open(split["conf"] / "keep.toml", "a") as f:
+            f.write(f'\n[remote]\napi_url = "{url}"\napi_key = "key"\n')
+        monkeypatch.delenv("KEEP_LOCAL_ONLY")
+        monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:1")
+        monkeypatch.setattr("keep.config._ollama_has_model", lambda *a, **k: True)
+
+        result = CliRunner().invoke(app, ["--store", str(split["store"]), "doctor"], terminal_width=200)
+
+        assert f"KEEP_LOCAL_ONLY=1 keep --store {split['conf']} data export" in result.output
+        assert f"KEEP_LOCAL_ONLY=1 keep --store {split['store']} data import" in result.output
+        assert url in result.output
 
     def test_doctor_does_not_start_a_daemon(self, split, monkeypatch):
         """Doctor's temporary store must not leave a daemon behind it."""

@@ -1705,6 +1705,7 @@ class TestMarkdownExport:
                 "queued": 1,
             }
 
+        monkeypatch.setenv("KEEP_CONFIG", str(store))
         monkeypatch.delenv("KEEP_LOCAL_ONLY", raising=False)
         monkeypatch.delenv("KEEPNOTES_API_KEY", raising=False)
         monkeypatch.setattr(cli_app, "_global_store", None)
@@ -1766,6 +1767,7 @@ class TestMarkdownExport:
                 "queued": 1,
             }
 
+        monkeypatch.setenv("KEEP_CONFIG", str(store))
         monkeypatch.delenv("KEEP_LOCAL_ONLY", raising=False)
         monkeypatch.delenv("KEEPNOTES_API_KEY", raising=False)
         monkeypatch.setattr(cli_app, "_global_store", None)
@@ -1882,6 +1884,7 @@ class TestMarkdownExport:
                 return 200, {"validated": True, "root": str((tmp_path / "vault").resolve())}
             return 200, {"sync": {"root": str((tmp_path / "vault").resolve())}}
 
+        monkeypatch.setenv("KEEP_CONFIG", str(store))
         monkeypatch.delenv("KEEP_LOCAL_ONLY", raising=False)
         monkeypatch.delenv("KEEPNOTES_API_KEY", raising=False)
         monkeypatch.setattr(cli_app, "_global_store", None)
@@ -1929,6 +1932,7 @@ class TestMarkdownExport:
             calls.append((method, port, path, body))
             return 200, {"mirrors": []}
 
+        monkeypatch.setenv("KEEP_CONFIG", str(store))
         monkeypatch.delenv("KEEP_LOCAL_ONLY", raising=False)
         monkeypatch.delenv("KEEPNOTES_API_KEY", raising=False)
         monkeypatch.setattr(cli_app, "_global_store", None)
@@ -1968,6 +1972,7 @@ class TestMarkdownExport:
             calls.append((method, port, path, body))
             return 200, {"stopped": True, "root": str(tmp_path / "vault")}
 
+        monkeypatch.setenv("KEEP_CONFIG", str(store))
         monkeypatch.delenv("KEEP_LOCAL_ONLY", raising=False)
         monkeypatch.delenv("KEEPNOTES_API_KEY", raising=False)
         monkeypatch.setattr(cli_app, "_global_store", None)

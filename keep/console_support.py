@@ -827,14 +827,9 @@ def _get_keeper(store: Optional[Path], *, _force_local: bool = False) -> "Keeper
                 load_config,
                 load_or_create_config,
             )
-            from .paths import get_config_dir
+            from .paths import resolve_config_dir
             from .remote import RemoteKeeper, resolve_remote_config
-            if os.environ.get("KEEP_CONFIG"):
-                remote_config_dir = get_config_dir()
-            elif actual_store is not None:
-                remote_config_dir = Path(actual_store).resolve()
-            else:
-                remote_config_dir = get_config_dir()
+            remote_config_dir = resolve_config_dir(actual_store)
 
             config = None
             try:
@@ -885,14 +880,9 @@ def _get_keeper(store: Optional[Path], *, _force_local: bool = False) -> "Keeper
 
     try:
         # Run setup wizard on first use (no existing config)
-        from .paths import get_config_dir
+        from .paths import resolve_config_dir
         from .setup_wizard import needs_wizard, run_wizard
-        if os.environ.get("KEEP_CONFIG"):
-            wizard_config_dir = get_config_dir()
-        elif actual_store is not None:
-            wizard_config_dir = Path(actual_store).resolve()
-        else:
-            wizard_config_dir = get_config_dir()
+        wizard_config_dir = resolve_config_dir(actual_store)
         wizard_config = None
         if needs_wizard(wizard_config_dir):
             store_path = Path(actual_store).resolve() if actual_store else None
@@ -2586,10 +2576,17 @@ def doctor(
     if store_path and cfg.backend == "local":
         source = find_misplaced_notes(store_path, cfg.path)
         if source:
+            from .remote import resolve_remote_config
+            # With a hosted account configured, a plain import would upload the
+            # notes. These commands promise a copy between local directories.
+            hosted = resolve_remote_config(cfg)
+            keep_cmd = "KEEP_LOCAL_ONLY=1 keep" if hosted else "keep"
             warn(f"Misplaced notes: earlier versions saved this store's notes in {source}")
             typer.echo("         To copy them into this store (existing notes are kept):")
-            typer.echo(f"           keep --store {shlex.quote(str(source))} data export misplaced-notes.json")
-            typer.echo(f"           keep --store {shlex.quote(str(store_path))} data import misplaced-notes.json")
+            typer.echo(f"           {keep_cmd} --store {shlex.quote(str(source))} data export misplaced-notes.json")
+            typer.echo(f"           {keep_cmd} --store {shlex.quote(str(store_path))} data import misplaced-notes.json")
+            if hosted:
+                typer.echo(f"         Without KEEP_LOCAL_ONLY=1, the import uploads the notes to {hosted.api_url}.")
             typer.echo(f"         Or keep using them where they are, with --store {shlex.quote(str(source))}")
             typer.echo(f"         Then delete {store_path / MISPLACED_NOTES_FILE} to dismiss this warning.")
 

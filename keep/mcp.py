@@ -163,16 +163,10 @@ class _RemoteBackend(_MCPBackend):
 
 def _resolve_config_dir():
     """Locate configuration using the same order as ordinary CLI commands."""
-    from .paths import get_config_dir
+    from .paths import resolve_config_dir
 
-    if os.environ.get("KEEP_CONFIG"):
-        return get_config_dir()
-    store_override = os.environ.get("KEEP_STORE_PATH")
-    if store_override:
-        from pathlib import Path
-
-        return Path(store_override).resolve()
-    return get_config_dir()
+    # `keep --store PATH mcp` passes the store on through KEEP_STORE_PATH.
+    return resolve_config_dir(os.environ.get("KEEP_STORE_PATH") or None)
 
 
 def _load_remote_config() -> tuple[Optional[RemoteConfig], Optional[Any]]:
