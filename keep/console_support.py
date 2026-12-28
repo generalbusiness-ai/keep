@@ -12,6 +12,7 @@ import logging
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -31,6 +32,7 @@ from .const import (
     DAEMON_PORT_FILE,
     DAEMON_TOKEN_FILE,
     DOCUMENTS_DB,
+    MISPLACED_NOTES_FILE,
     OPS_LOG_FILE,
     PENDING_SUMMARIES_DB,
     WORK_QUEUE_DB,
@@ -2492,10 +2494,9 @@ def doctor(
     """Diagnostic checks for debugging setup and crash issues."""
     if log:
         from .config import load_or_create_config
-        from .paths import get_config_dir, get_default_store_path
+        from .paths import get_default_store_path, resolve_config_dir
         actual_store = store if store is not None else _get_store_override()
-        config_dir = Path(actual_store).resolve() if actual_store else get_config_dir()
-        cfg = load_or_create_config(config_dir)
+        cfg = load_or_create_config(resolve_config_dir(actual_store))
         sp = Path(get_default_store_path(cfg) if actual_store is None else actual_store)
         log_path = sp / OPS_LOG_FILE
         if not log_path.exists():
@@ -2552,11 +2553,10 @@ def doctor(
 
     # 3. Store config
     from .config import load_or_create_config
-    from .paths import get_config_dir, get_default_store_path
+    from .paths import find_misplaced_notes, get_default_store_path, resolve_config_dir
     try:
         actual_store = store if store is not None else _get_store_override()
-        config_dir = Path(actual_store).resolve() if actual_store else get_config_dir()
-        cfg = load_or_create_config(config_dir)
+        cfg = load_or_create_config(resolve_config_dir(actual_store))
         store_path = Path(get_default_store_path(cfg) if actual_store is None else actual_store)
         emb_name = cfg.embedding.name if cfg and cfg.embedding else "none"
         sum_name = cfg.summarization.name if cfg and cfg.summarization else "none"
@@ -2581,6 +2581,17 @@ def doctor(
         ok("SQLite: no documents.db yet (new store)")
     else:
         fail("SQLite: skipped (no store path)")
+
+    # Notes that 0.163.8 or earlier saved outside this store
+    if store_path and cfg.backend == "local":
+        source = find_misplaced_notes(store_path, cfg.path)
+        if source:
+            warn(f"Misplaced notes: earlier versions saved this store's notes in {source}")
+            typer.echo("         To copy them into this store (existing notes are kept):")
+            typer.echo(f"           keep --store {shlex.quote(str(source))} data export misplaced-notes.json")
+            typer.echo(f"           keep --store {shlex.quote(str(store_path))} data import misplaced-notes.json")
+            typer.echo(f"         Or keep using them where they are, with --store {shlex.quote(str(source))}")
+            typer.echo(f"         Then delete {store_path / MISPLACED_NOTES_FILE} to dismiss this warning.")
 
     # 5. Embedding provider
     if cfg and cfg.embedding:
@@ -2777,6 +2788,7 @@ def doctor(
     from .config import ProviderConfig, StoreConfig
     from .api import Keeper
     tmp_dir = None
+    round_trip = None
     try:
         tmp_dir = tempfile.mkdtemp(prefix="keep_doctor_")
         tmp_path = Path(tmp_dir)
@@ -2788,9 +2800,14 @@ def doctor(
             max_summary_length=10000,
         )
         t0 = time.perf_counter()
-        kp = Keeper(tmp_dir, config=test_config)
-        kp.put("The quick brown fox jumps over the lazy dog", id="doctor_test")
-        item = kp.get("doctor_test")
+        round_trip = Keeper(tmp_dir, config=test_config, defer_startup_maintenance=True)
+        # put() queues background work, which would start a detached daemon for
+        # this store. It would outlive the directory, and could not be stopped
+        # reliably: a daemon only writes its PID file once it has finished
+        # starting. This check needs no background work, so never start one.
+        round_trip._spawn_processor = lambda: False
+        round_trip.put("The quick brown fox jumps over the lazy dog", id="doctor_test")
+        item = round_trip.get("doctor_test")
         elapsed_ms = (time.perf_counter() - t0) * 1000
         if item and "fox" in item.summary:
             ok(f"Round-trip: put + get in {elapsed_ms:.0f}ms")
@@ -2799,6 +2816,8 @@ def doctor(
     except Exception as e:
         fail(f"Round-trip: {e}")
     finally:
+        if round_trip is not None:
+            round_trip.close()
         if tmp_dir:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 

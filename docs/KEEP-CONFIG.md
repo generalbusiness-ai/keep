@@ -38,8 +38,9 @@ keep config providers.embedding       # Embedding provider name
 The config file is `keep.toml` inside the config directory. The config directory is resolved in this order:
 
 1. **`KEEP_CONFIG` environment variable** — explicit path to config directory
-2. **Tree-walk** — search from current directory up to `~` for `.keep/keep.toml`
-3. **Default** — `~/.keep/`
+2. **The store directory** — a store named on the command line (`--store` or `KEEP_STORE_PATH`), or with the `store_path` argument in Python, doubles as the config directory
+3. **Tree-walk** — search from current directory up to `~` for `.keep/keep.toml`
+4. **Default** — `~/.keep/`
 
 The tree-walk enables project-local stores: place a `.keep/keep.toml` in your project root and `keep` will use it when you're in that directory tree.
 
@@ -51,6 +52,8 @@ The store (where data lives) is resolved separately from config:
 2. **`KEEP_STORE_PATH` environment variable**
 3. **`store.path` in config file** — `[store]` section of `keep.toml`
 4. **Config directory itself** — backwards compatibility default
+
+Everything in a store is saved in this one directory. With `KEEP_CONFIG` set, several stores can share one config file and still keep their notes separate.
 
 ## Config file format
 
@@ -366,6 +369,15 @@ keep doctor                           # Check providers, store, integrations
 **Model download hangs:** First use of local models downloads weights (~minutes). Cached in `~/.cache/`.
 
 **ChromaDB errors:** Delete `~/.keep/chroma/` to reset.
+
+**Notes missing after upgrading from 0.163.8 or earlier:** Those versions could save notes in the wrong directory. It happened when `--store` or `KEEP_STORE_PATH` named one directory and `keep.toml` pointed to another. keep now uses the store you name, so notes in the other directory no longer appear. They have not been deleted. Run `keep doctor` with the same store settings to see where they are, then copy them into your store:
+
+```bash
+keep --store /other/directory data export misplaced-notes.json
+keep --store /your/store data import misplaced-notes.json
+```
+
+The import keeps the notes already in your store. keep doesn't copy the notes for you, because the other directory may be a separate store that you use on purpose. If it is, check the exported file for notes that don't belong before you import it.
 
 **Slow local summarization:** Large content is summarized in the background automatically. Use `keep daemon` to monitor progress.
 

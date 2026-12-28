@@ -8,6 +8,11 @@ Add new constants here when a value is used in more than one module.
 WORK_QUEUE_DB = "continuation.db"
 PENDING_SUMMARIES_DB = "pending_summaries.db"
 DOCUMENTS_DB = "documents.db"
+PLANNER_STATS_DB = "planner_stats.db"
+
+# Left in a store whose notes an older version wrote to a different directory.
+# Holds that directory's path; see keep.paths.find_misplaced_notes().
+MISPLACED_NOTES_FILE = ".misplaced-notes"
 
 # -- Daemon --
 DAEMON_PORT = 5337

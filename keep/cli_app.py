@@ -62,7 +62,7 @@ from .ignore import merge_excludes, parse_ignore_patterns
 from . import markdown_export as _markdown_export
 from .markdown_import import count_markdown_import_files
 from .markdown_mirrors import run_markdown_export_once
-from .paths import get_config_dir, get_default_store_path
+from .paths import get_config_dir, get_default_store_path, resolve_config_dir
 from .remote import RemoteKeeper, resolve_remote_config
 from .setup_wizard import run_wizard
 from .state_doc_runtime import FlowResult
@@ -1036,8 +1036,12 @@ def _resolved_store_path() -> Path:
 
 
 def _config_dir_for_store() -> Path:
-    """Return the config directory for commands that read local settings."""
-    return _resolved_store_path() if _global_store else get_config_dir()
+    """Return the config directory for commands that read local settings.
+
+    Must match what the daemon's Keeper uses for the same store, or commands
+    would read and write settings that never take effect.
+    """
+    return resolve_config_dir(_resolved_store_path() if _global_store else None)
 
 
 # ---------------------------------------------------------------------------
@@ -2773,7 +2777,11 @@ def doctor(
     use_faulthandler: Annotated[bool, typer.Option("--faulthandler", help="Enable faulthandler")] = False,
 ):
     """Diagnostic checks for debugging setup and crash issues."""
-    doctor_impl(log=log, use_faulthandler=use_faulthandler)
+    doctor_impl(
+        store=_resolved_store_path() if _global_store else None,
+        log=log,
+        use_faulthandler=use_faulthandler,
+    )
 
 
 @app.command()

@@ -4,8 +4,9 @@ Config and store discovery follows this priority:
 
 Config discovery:
 1. KEEP_CONFIG envvar (path to .keep/ directory)
-2. Tree-walk from cwd up to ~, find first .keep/keep.toml
-3. ~/.keep/ default
+2. The store directory, if a store was named explicitly
+3. Tree-walk from cwd up to ~, find first .keep/keep.toml
+4. ~/.keep/ default
 
 Store resolution:
 1. --store CLI option (passed to Keeper)
@@ -16,14 +17,17 @@ Store resolution:
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
+from .const import DOCUMENTS_DB, MISPLACED_NOTES_FILE, PLANNER_STATS_DB
+
 if TYPE_CHECKING:
     from .config import StoreConfig
 
-
+logger = logging.getLogger(__name__)
 
 
 def find_config_dir(start_path: Optional[Path] = None) -> Path:
@@ -72,6 +76,87 @@ def get_config_dir() -> Path:
     if env:
         return Path(env).expanduser().resolve()
     return find_config_dir()
+
+
+def resolve_config_dir(store_override: str | Path | None = None) -> Path:
+    """Get the config directory to use with an optional explicit store.
+
+    ``KEEP_CONFIG`` always wins. Without it, an explicitly named store doubles
+    as its own config directory (backwards compat), so the tree-walk only
+    applies when no store was named.
+
+    Args:
+        store_override: Store named by ``--store`` or a ``store_path`` argument.
+
+    Returns:
+        Path to the directory holding (or to hold) keep.toml.
+    """
+    if store_override is not None and not os.environ.get("KEEP_CONFIG"):
+        return Path(store_override).resolve()
+    return get_config_dir()
+
+
+def find_misplaced_notes(store_path: Path, configured_path: Path) -> Optional[Path]:
+    """Find notes that an older version saved outside the requested store.
+
+    Through 0.163.8, a store named by ``--store`` or ``KEEP_STORE_PATH`` got its
+    logs and planner statistics, but its notes database was opened in the
+    directory that keep.toml pointed at. That leaves a recognizable trace: the
+    store has planner statistics but no notes database, and the configured
+    directory has one. A store that has never been opened has neither file.
+
+    This only reads. The notes are never moved automatically, because the other
+    directory may be a store in its own right, and copying it could put private
+    notes into a shared one.
+
+    Args:
+        store_path: The store that was asked for.
+        configured_path: Where keep.toml alone would put the store.
+
+    Returns:
+        The directory holding the misplaced notes, or None.
+    """
+    marker = store_path / MISPLACED_NOTES_FILE
+    try:
+        recorded = marker.read_text(encoding="utf-8").strip()
+    except OSError:
+        recorded = ""
+    if recorded:
+        return Path(recorded)
+
+    configured = configured_path.expanduser().resolve()
+    if (
+        configured != store_path.resolve()
+        and (store_path / PLANNER_STATS_DB).exists()
+        and not (store_path / DOCUMENTS_DB).exists()
+        and (configured / DOCUMENTS_DB).exists()
+    ):
+        return configured
+    return None
+
+
+def record_misplaced_notes(store_path: Path, configured_path: Path) -> None:
+    """Warn about misplaced notes, and remember where they are.
+
+    Opening the store creates its notes database, which erases the evidence that
+    ``find_misplaced_notes`` looks for. Call this first: it saves the location in
+    a marker file so ``keep doctor`` keeps reporting it until the user deletes it.
+    """
+    source = find_misplaced_notes(store_path, configured_path)
+    if source is None:
+        return
+    marker = store_path / MISPLACED_NOTES_FILE
+    logger.warning(
+        "Earlier versions saved notes for the store %s in %s instead. "
+        "Run `keep doctor` with the same store settings to see how to copy them. "
+        "Delete %s to dismiss this warning.",
+        store_path, source, marker,
+    )
+    if not marker.exists():
+        try:
+            marker.write_text(f"{source}\n", encoding="utf-8")
+        except OSError as e:
+            logger.warning("Could not record the location of misplaced notes: %s", e)
 
 
 def get_default_store_path(config: Optional[StoreConfig] = None) -> Path:

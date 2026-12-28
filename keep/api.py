@@ -76,7 +76,7 @@ from .body_policy import (
     normalize_body_authority,
     resolve_body_authority,
 )
-from .paths import get_config_dir, get_default_store_path
+from .paths import get_default_store_path, record_misplaced_notes, resolve_config_dir
 from .planner_stats import PlannerStatsStore, build_scope_key
 from .provider_identity import provider_model_name
 from .protocol import DocumentStoreProtocol, VectorStoreProtocol, PendingQueueProtocol
@@ -106,7 +106,7 @@ from .types import (
     repair_surrogate_text,
 )
 from .context_cache import ContextCache
-from .const import STATE_PROMPT
+from .const import PLANNER_STATS_DB, STATE_PROMPT
 from .flow_client import (
     delete_item as flow_delete_item,
     find_items as flow_find_items,
@@ -247,21 +247,22 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             # Injected config — skip filesystem discovery
             self._config: StoreConfig = config
             self._store_path = config.path if config.path else Path(".")
+            configured_path = self._store_path
         else:
             # Resolve config and store paths from filesystem.
-            # KEEP_CONFIG takes priority for config dir; otherwise
-            # store_path doubles as config dir (backwards compat).
-            explicit_config = os.environ.get("KEEP_CONFIG")
+            self._config = load_or_create_config(resolve_config_dir(store_path))
             if store_path is not None:
                 self._store_path = Path(store_path).resolve()
-                config_dir = Path(explicit_config).expanduser().resolve() if explicit_config else self._store_path
             else:
-                config_dir = get_config_dir()
-
-            self._config = load_or_create_config(config_dir)
-
-            if store_path is None:
                 self._store_path = get_default_store_path(self._config)
+
+            # config.path is where create_stores() opens the databases, but
+            # load_config() can only fill it in from keep.toml. An explicit
+            # store_path and KEEP_STORE_PATH both outrank keep.toml, so write the
+            # resolved store back; otherwise the notes land in a different
+            # directory from everything else. save_config() never persists path.
+            configured_path = self._config.path
+            self._config.path = self._store_path
 
         # --- Document provider ---
         registry = get_registry()
@@ -307,7 +308,11 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             self._pending_queue = pending_queue or NullPendingQueue()
             self._is_local = False
         else:
-            # Factory-based creation from config
+            # Factory-based creation from config.
+            # Look for notes an older version misplaced before create_stores()
+            # makes a new database here, which would hide the evidence.
+            if self._config.backend == "local":
+                record_misplaced_notes(self._store_path, configured_path)
             bundle = create_stores(self._config)
             self._document_store = bundle.doc_store
             self._store = bundle.vector_store
@@ -417,7 +422,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         if self._is_local:
             try:
                 self._planner_stats = PlannerStatsStore(
-                    self._store_path / "planner_stats.db"
+                    self._store_path / PLANNER_STATS_DB
                 )
                 # Bootstrap: enqueue rebuild task if stats have never been built.
                 # The daemon will pick this up on its next tick.
