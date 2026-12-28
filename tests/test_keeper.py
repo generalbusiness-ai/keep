@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from keep.api import Keeper
+from tests.conftest import _cleanup_daemons_under
 
 
 def _has_embedding_provider() -> bool:
@@ -38,15 +39,23 @@ pytestmark = [
 
 
 @pytest.fixture(scope="module")
-def keeper():
+def keeper(tmp_path_factory):
     """Create a single Keeper instance for all tests in module.
 
     Uses module scope to load the model only once.
+
+    Writes through this Keeper auto-start a detached daemon for its store. The
+    per-test cleanup in conftest only looks under each test's own ``tmp_path``,
+    so this fixture has to reap that daemon itself. The store must also live in
+    pytest's temp tree: ``_cleanup_daemons_under`` ignores processes elsewhere.
     """
-    with tempfile.TemporaryDirectory() as tmpdir:
-        kp = Keeper(store_path=Path(tmpdir))
+    root = tmp_path_factory.mktemp("keeper-store")
+    kp = Keeper(store_path=root)
+    try:
         yield kp
+    finally:
         kp.close()
+        _cleanup_daemons_under(root)
 
 
 class TestKeeperBasics:
