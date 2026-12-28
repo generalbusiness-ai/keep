@@ -308,6 +308,51 @@ project = "file-project"
         assert "[remote]" in saved
         assert 'api_key = "kn_file"' in saved
 
+    def test_local_only_does_not_delete_saved_api_providers(self, tmp_path, monkeypatch) -> None:
+        """KEEP_LOCAL_ONLY turns API providers off for one process, not for good."""
+        from keep.config import ProviderConfig, load_config, save_config
+
+        monkeypatch.setenv("KEEP_LOCAL_ONLY", "1")
+        config_path = tmp_path / "keep.toml"
+        config_path.write_text(
+            """
+[store]
+version = 3
+
+[embedding]
+name = "openai"
+model = "text-embedding-3-small"
+api_key = "sk-test"
+
+[summarization]
+name = "anthropic"
+model = "claude-haiku"
+""".strip() + "\n",
+            encoding="utf-8",
+        )
+        config_path.chmod(0o644)
+
+        config = load_config(tmp_path)
+        assert config.embedding is None
+        assert config.summarization.name == "truncate"
+        save_config(config)
+
+        # The saved key still needs protecting, though it was inactive here.
+        assert config_path.stat().st_mode & 0o777 == 0o600
+        monkeypatch.delenv("KEEP_LOCAL_ONLY")
+        reloaded = load_config(tmp_path)
+        assert reloaded.embedding.name == "openai"
+        assert reloaded.embedding.params["model"] == "text-embedding-3-small"
+        assert reloaded.summarization.name == "anthropic"
+
+        # Choosing another provider while local-only still replaces the old one.
+        monkeypatch.setenv("KEEP_LOCAL_ONLY", "1")
+        config = load_config(tmp_path)
+        config.embedding = ProviderConfig("ollama", {"model": "nomic-embed-text"})
+        save_config(config)
+        monkeypatch.delenv("KEEP_LOCAL_ONLY")
+        assert load_config(tmp_path).embedding.name == "ollama"
+
     def test_save_config_omits_env_only_remote(self, tmp_path, monkeypatch) -> None:
         """Env-only remote credentials should not be written to keep.toml."""
         from keep.config import load_config, save_config

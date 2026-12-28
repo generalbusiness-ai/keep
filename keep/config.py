@@ -238,6 +238,11 @@ class StoreConfig:
     # section instead of deleting or overwriting it with ambient smoke/debug env.
     remote_persist: Optional[RemoteConfig] = field(default=None, repr=False, compare=False)
     remote_from_env: bool = field(default=False, repr=False, compare=False)
+    # API providers that KEEP_LOCAL_ONLY turned off for this process. They are
+    # still the user's settings, so save_config() must write them back rather
+    # than delete them from keep.toml.
+    embedding_persist: Optional[ProviderConfig] = field(default=None, repr=False, compare=False)
+    summarization_persist: Optional[ProviderConfig] = field(default=None, repr=False, compare=False)
 
     # Required tags — put() raises ValueError if any of these keys are missing.
     # System notes (dot-prefix IDs like .meta/*, .tag/*) are exempt.
@@ -939,6 +944,8 @@ def load_config(config_dir: Path) -> StoreConfig:
 
     # KEEP_LOCAL_ONLY=1 overrides remote providers to None/fallback.
     # A provider with base_url set is targeting a local server — keep it.
+    embedding_persist = None
+    summarization_persist = None
     if os.environ.get("KEEP_LOCAL_ONLY"):
         _REMOTE_PROVIDERS = {"voyage", "openai", "openrouter", "gemini", "anthropic", "mistral"}
 
@@ -948,8 +955,10 @@ def load_config(config_dir: Path) -> StoreConfig:
             return not cfg.params.get("base_url")
 
         if _is_remote(embedding_config):
+            embedding_persist = embedding_config
             embedding_config = None
         if _is_remote(summarization_config):
+            summarization_persist = summarization_config
             summarization_config = ProviderConfig("truncate")
         remote = None
 
@@ -987,6 +996,8 @@ def load_config(config_dir: Path) -> StoreConfig:
         remote=remote,
         remote_persist=remote_persist,
         remote_from_env=remote_from_env,
+        embedding_persist=embedding_persist,
+        summarization_persist=summarization_persist,
         backend=backend,
         backend_params=backend_params,
         budget_per_flow=budget_per_flow,
@@ -1071,11 +1082,17 @@ def save_config(config: StoreConfig) -> None:
         "store": store_section,
     }
 
-    # Persist real providers; skip fallbacks so load_config() re-detects
-    if config.embedding:
-        data["embedding"] = provider_to_dict(config.embedding)
-    if config.summarization and config.summarization.name not in _FALLBACK_PROVIDERS:
-        data["summarization"] = provider_to_dict(config.summarization)
+    # Persist real providers; skip fallbacks so load_config() re-detects.
+    # Where KEEP_LOCAL_ONLY turned one off, write back the user's own setting,
+    # unless a different provider has been chosen since.
+    embedding = config.embedding or config.embedding_persist
+    if embedding:
+        data["embedding"] = provider_to_dict(embedding)
+    summarization = config.summarization
+    if not summarization or summarization.name in _FALLBACK_PROVIDERS:
+        summarization = config.summarization_persist
+    if summarization:
+        data["summarization"] = provider_to_dict(summarization)
     if config.document:
         data["document"] = provider_to_dict(config.document)
     if config.media:
@@ -1125,7 +1142,7 @@ def save_config(config: StoreConfig) -> None:
     # can enforce restrictive file permissions (0o600) to prevent other users
     # on the system from reading plaintext credentials.
     _secret_providers = [
-        config.embedding, config.summarization, config.document,
+        embedding, summarization, config.document,
         config.media, config.analyzer, config.content_extractor,
     ]
     has_provider_secrets = any(
