@@ -52,8 +52,11 @@ dependencies = [
     # quadratic parsing), fixed by 6.19.0. GHSA-5hx5-vpf9-5wcv (unvalidated
     # JPEG data invoking arbitrary image parsers) requires 6.21.1.
     # CVE-2026-119203..119209 (crafted-PDF loops and resource exhaustion)
-    # require 6.21.4.
-    "pypdf>=6.21.4",
+    # require 6.21.4. CVE-2026-150312 (oversized CMap entries exhaust memory
+    # during text extraction) requires 7.2.0. 7.3.1 through 7.4.2 add further
+    # CMap, content-stream and ASCII85 limits on the same extract_text() path
+    # keep runs on every indexed PDF, so take those as well.
+    "pypdf>=7.4.2",
     "pypdfium2>=4.0",
     "beautifulsoup4>=4.9",
     # Security floor: CVE-2026-85999/86000 (further CSS selector parser
@@ -169,13 +172,14 @@ local = [
     # Security floors for the local-model stack: unsafe model loading, tokenizer
     # path traversal, and manifest exclusion bypass (PYSEC-2025-194,
     # PYSEC-2026-2289/2290/3929/3447). Keep these in the optional extra.
+    # CVE-2026-145808 (`transformers serve` ignores the force_model pin, so
+    # unauthenticated clients can load arbitrary models) requires transformers
+    # 5.25.0. keep never runs that server; the floor keeps the audit clean.
+    # 5.25.0 also requires tokenizers>=0.23.1,<0.24, so the tokenizers<=0.23.0
+    # pin that worked around issue #13 is gone: it would now be unsatisfiable.
     "torch>=2.13.0",
-    "transformers>=5.10.0",
+    "transformers>=5.25.0",
     "setuptools>=83.0.0",
-    # transformers 5.9.0 caps tokenizers<=0.23.0 but pip resolves 0.23.1,
-    # breaking `import sentence_transformers` on fresh installs (issue #13).
-    # Remove once transformers relaxes its tokenizers cap.
-    "tokenizers<=0.23.0",
 ]
 # Media description (Apple Silicon vision + audio models)
 media = [
@@ -184,7 +188,7 @@ media = [
     # The media stack shares the local-model security floors. Repeat them so
     # installing [media] without [local] also excludes vulnerable versions.
     "torch>=2.13.0; platform_system == 'Darwin' and platform_machine == 'arm64'",
-    "transformers>=5.10.0; platform_system == 'Darwin' and platform_machine == 'arm64'",
+    "transformers>=5.25.0; platform_system == 'Darwin' and platform_machine == 'arm64'",
     "setuptools>=83.0.0; platform_system == 'Darwin' and platform_machine == 'arm64'",
 ]
 # LangChain integration (LangGraph BaseStore, Retriever, Tools, Middleware)

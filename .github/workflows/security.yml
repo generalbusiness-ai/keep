@@ -99,8 +99,16 @@ jobs:
           #   Trail of Bits publishes a drop-in fork, "meteorjson"; we are not
           #   adopting it because keep does not use orjson directly and
           #   [tool.uv] overrides do not reach users who pip-install keep-skill.
+          # CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9): Pillow ImageMath crashes the
+          #   process on INT32_MIN / -1 (or % -1) over mode "I" images. The fix
+          #   is merged upstream (python-pillow/Pillow#10641) for 13.1.0, which
+          #   is not released yet; 13.0.0, the latest, is affected. keep only
+          #   opens images to read their size and EXIF tags and never calls
+          #   ImageMath, so the crash is unreachable.
           # Re-check every ignore here before each release: drop it and
           #   raise the chromadb floor as soon as a fixed release ships.
+          #   For Pillow, drop the ignore and raise the floor to 13.1.0 as soon
+          #   as that release is out.
           #   For orjson, drop the three ignores once a patched orjson (or a
           #   chromadb/langsmith release that drops orjson) is available.
           pip-audit -r /tmp/requirements.txt --disable-pip --desc \
@@ -110,4 +118,5 @@ jobs:
             --ignore-vuln CVE-2026-45833 \
             --ignore-vuln CVE-2026-111182 \
             --ignore-vuln CVE-2026-111189 \
-            --ignore-vuln CVE-2026-120506
+            --ignore-vuln CVE-2026-120506 \
+            --ignore-vuln CVE-2026-137940

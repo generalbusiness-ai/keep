@@ -54,7 +54,8 @@ wrong rather than deferring it.
      --ignore-vuln CVE-2026-45833 \
      --ignore-vuln CVE-2026-111182 \
      --ignore-vuln CVE-2026-111189 \
-     --ignore-vuln CVE-2026-120506
+     --ignore-vuln CVE-2026-120506 \
+     --ignore-vuln CVE-2026-137940
    ```
    Recheck each exception against current upstream advisories before release.
    Remove exceptions when fixes become available and raise the affected
