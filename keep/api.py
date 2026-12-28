@@ -100,7 +100,7 @@ from .types import (
     casefold_tags, casefold_tags_for_index, filter_non_system_tags,
     iter_tag_pairs, note_display_name, normalize_edge_value, set_tag_values, tag_values, parse_ref, format_ref,
     SYSTEM_TAG_PREFIX, local_date, utc_now,
-    parse_utc_timestamp, validate_tag_key, validate_id, normalize_id, is_part_id,
+    parse_utc_timestamp, validate_tag_key, validate_id, normalize_id, is_part_id, parse_version_ref,
     is_system_id, file_uri_to_path,
     MAX_TAG_VALUE_LENGTH,
     repair_surrogate_text,
@@ -5057,6 +5057,23 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         """Delete an item via the flow host interface."""
         return flow_delete_item(self, id, delete_versions=delete_versions)
 
+    def _undo_direct(self, id: str) -> dict[str, Any]:
+        """Remove exactly one version, with an explicit outcome for clients."""
+        base, selector = parse_version_ref(id)
+        if selector is not None:
+            if selector == 0:
+                raise ValueError("Use the bare note ID to undo the current edit")
+            if not self.delete_version(base, selector):
+                raise ValueError(f"Version not found: {id}")
+            return {"deleted": id, "reverted": False}
+        if "@V{" in id:
+            raise ValueError(f"Invalid version selector: {id}")
+        base = normalize_id(base)
+        if not self._document_store.exists(self._resolve_doc_collection(), base):
+            raise ValueError(f"Note not found: {id}")
+        restored = self.revert(base)
+        return {"deleted": id, "reverted": restored is not None}
+
     def revert(self, id: str) -> Optional[Item]:
         """Revert to the previous version, or delete if no versions exist.
 
@@ -5071,11 +5088,12 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         doc_coll = self._resolve_doc_collection()
         chroma_coll = self._resolve_chroma_collection()
 
+        current = self._document_store.get(doc_coll, id)
         max_ver = self._document_store.max_version(doc_coll, id)
 
         if max_ver == 0:
-            # No history — full delete
-            self.delete(id)
+            # Never drop archived versions created by an intervening write.
+            self._delete_direct(id, delete_versions=False)
             return None
 
         # Get the versioned ChromaDB ID we need to promote
@@ -5088,9 +5106,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         restored = self._document_store.restore_latest_version(doc_coll, id)
 
         if restored is None:
-            # Shouldn't happen given version_count > 0, but be safe
-            self.delete(id)
-            return None
+            raise ValueError(f"Version changed while undoing {id}. Check the note and try again.")
 
         # Update ChromaDB: replace current with restored version's data
         if archived_embedding:
@@ -5121,7 +5137,10 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         self._store.delete_parts(chroma_coll, id)
         self._document_store.delete_parts(doc_coll, id)
 
-        return self.get(id)
+        old_tags = dict(current.tags) if current else {}
+        self._process_edge_tags(id, restored.tags, old_tags, doc_coll, summary=restored.summary)
+        self._context_cache.notify_write(id, old_tags=old_tags, new_tags=restored.tags)
+        return self._get_direct(id)
 
     def delete_version(self, id: str, offset: int) -> bool:
         """Delete a specific archived version by public selector.
@@ -5148,7 +5167,8 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             return False
 
         # Delete from SQLite
-        self._document_store.delete_version(doc_coll, id, version_info.version)
+        if not self._document_store.delete_version(doc_coll, id, version_info.version):
+            return False
 
         # Delete from ChromaDB
         versioned_chroma_id = f"{id}@v{version_info.version}"
@@ -5281,6 +5301,8 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             raise ValueError("Name cannot be empty")
         name = normalize_id(name)
         source_id = normalize_id(source_id)
+        if name == source_id:
+            raise ValueError("Source and destination must be different notes")
         if is_part_id(name):
             raise ValueError(
                 f"Cannot move to a part ID: {name!r}. "
@@ -5296,141 +5318,82 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         doc_coll = self._resolve_doc_collection()
         chroma_coll = self._resolve_chroma_collection()
 
-        # Get the source's archived version numbers before extraction
-        # (needed to map to ChromaDB versioned IDs)
-        source_versions = self._document_store.list_versions(
-            doc_coll, source_id, limit=10000
-        )
-        source_current = self._document_store.get(doc_coll, source_id)
-        if source_current is None:
-            raise ValueError(f"Source document '{source_id}' not found")
-
-        # Identify which versions will be extracted (for ChromaDB cleanup)
-        def _tags_match(item_tags: dict, filt: dict) -> bool:
-            for k in filt:
-                wanted = set(tag_values(filt, k))
-                if not wanted:
-                    continue
-                stored_values = set(tag_values(item_tags, k))
-                if not wanted.issubset(stored_values):
-                    return False
-            return True
-
-        if only_current:
-            # Only extract the tip — no archived versions
-            matched_version_nums = []
-            if tags:
-                current_matches = _tags_match(source_current.tags, tags)
-            else:
-                current_matches = True
-        elif tags:
-            matched_version_nums = [
-                v.version for v in source_versions
-                if _tags_match(v.tags, tags)
-            ]
-            current_matches = _tags_match(source_current.tags, tags)
-        else:
-            matched_version_nums = [v.version for v in source_versions]
-            current_matches = True
-
-        # Extract in DocumentStore (SQLite side)
+        source = self._document_store.get(doc_coll, source_id)
+        if source is None:
+            raise ValueError(f"Source note '{source_id}' not found")
+        destination = self._document_store.get(doc_coll, name)
+        # Only a partial move can promote an archived source. Capture its
+        # original ID before extraction removes it from the history.
+        candidates = self._document_store.list_versions(doc_coll, source_id, limit=0) if tags or only_current else []
         extracted, new_source, base_version = self._document_store.extract_versions(
-            doc_coll, source_id, name, tag_filter=tags,
-            only_current=only_current,
+            doc_coll, source_id, name, tag_filter=tags, only_current=only_current,
         )
 
-        # ChromaDB side: move embeddings
+        # Use the datastore's actual selection, including gaps from earlier
+        # deletions. Repeating the filter here used to lose versions and links.
+        moved_head = extracted[-1].version == 0
+        saved_tags = dict(extracted[-1].tags, _saved_from=source_id, _saved_at=utc_now())
+        self._document_store.update_tags(doc_coll, name, saved_tags)
+        old_tags = destination.tags if destination else {}
+        self._process_edge_tags(name, saved_tags, old_tags, doc_coll, summary=extracted[-1].summary)
+        self._context_cache.notify_write(name, old_tags=old_tags, new_tags=saved_tags)
 
-        # 1. Collect source ChromaDB IDs for matched versions
-        source_chroma_ids = [f"{source_id}@v{n}" for n in matched_version_nums]
-        if current_matches:
-            source_chroma_ids.append(source_id)
+        # A mapping is (original vector ID, new note ID, version or 0, record, tags).
+        # Archive the old destination before overwriting its current embedding.
+        moves = []
+        if destination and base_version > 1:
+            moves.append((name, name, base_version - 1, destination, destination.tags))
+        for i, record in enumerate(extracted):
+            old_id = f"{source_id}@v{record.version}" if record.version else source_id
+            version = 0 if i == len(extracted) - 1 else base_version + i
+            moves.append((old_id, name, version, record, record.tags if version else saved_tags))
 
-        # 2. If target already exists, archive its current embedding
-        # (extract_versions already archived the SQLite side; we mirror in ChromaDB)
-        if base_version > 1:
-            archive_version = base_version - 1  # version assigned by _archive_current_unlocked
-            existing = self._store.get_entries_full(chroma_coll, [name])
-            if existing and existing[0].get("embedding") is not None:
-                entry = existing[0]
-                archived_vid = f"{name}@v{archive_version}"
-                archived_tags = dict(entry["tags"])
-                archived_tags["_version"] = str(archive_version)
-                archived_tags["_base_id"] = name
-                self._store.upsert_batch(
-                    chroma_coll,
-                    [archived_vid],
-                    [entry["embedding"]],
-                    [entry["summary"] or ""],
-                    [casefold_tags_for_index(archived_tags)],
-                )
+        if moved_head:
+            if new_source is None:
+                self._document_store.delete_edges_for_source(doc_coll, source_id)
+                self._context_cache.notify_delete(source_id, old_tags=source.tags)
+            else:
+                moved = {v.version for v in extracted}
+                promoted = next((v.version for v in candidates if v.version not in moved), None)
+                previous = f"{source_id}@v{promoted}" if promoted else None
+                moves.append((previous, source_id, 0, new_source, new_source.tags))
+                self._process_edge_tags(source_id, new_source.tags, source.tags, doc_coll, summary=new_source.summary)
+                self._context_cache.notify_write(source_id, old_tags=source.tags, new_tags=new_source.tags)
 
-        # 3. Batch-get embeddings from source
-        embedding_map: dict[str, list[float]] = {}
-        if source_chroma_ids:
-            source_entries = self._store.get_entries_full(chroma_coll, source_chroma_ids)
-            for entry in source_entries:
-                if entry.get("embedding") is not None:
-                    embedding_map[entry["id"]] = entry["embedding"]
+        # Parts describe a particular head. Leaving them attached to a
+        # different head makes both search and exported sidecars misleading.
+        for changed in ([name, source_id] if moved_head else [name]):
+            self._document_store.delete_parts(doc_coll, changed)
+            self._store.delete_parts(chroma_coll, changed)
 
-            # 4. Batch-delete source entries
-            found_ids = [entry["id"] for entry in source_entries]
-            if found_ids:
-                self._store.delete_entries(chroma_coll, found_ids)
-
-        # 5. Insert target entries with new IDs
-        # The extracted list is chronological (oldest first),
-        # last one is current, rest are history
-        target_ids = []
-        target_embeddings = []
-        target_summaries = []
-        target_tags = []
-
-        # History versions (sequential from base_version)
-        for seq, vi in enumerate(extracted[:-1], start=base_version):
-            target_vid = f"{name}@v{seq}"
-            # Find the embedding for this version
-            source_vid = f"{source_id}@v{vi.version}" if vi.version > 0 else source_id
-            emb = embedding_map.get(source_vid)
-            if emb is not None:
-                ver_tags = dict(vi.tags)
-                ver_tags["_version"] = str(seq)
-                ver_tags["_base_id"] = name
-                target_ids.append(target_vid)
-                target_embeddings.append(emb)
-                target_summaries.append(vi.summary)
-                target_tags.append(ver_tags)
-
-        # Current (newest extracted)
-        newest = extracted[-1]
-        source_cur_id = f"{source_id}@v{newest.version}" if newest.version > 0 else source_id
-        cur_emb = embedding_map.get(source_cur_id)
-        if cur_emb is not None:
-            cur_tags = dict(newest.tags)
-            cur_tags["_saved_from"] = source_id
-            cur_tags["_saved_at"] = utc_now()
-            target_ids.append(name)
-            target_embeddings.append(cur_emb)
-            target_summaries.append(newest.summary)
-            target_tags.append(cur_tags)
-
-        # 6. Batch-insert/update into ChromaDB
-        if target_ids:
-            self._store.upsert_batch(
-                chroma_coll,
-                target_ids,
-                target_embeddings,
-                target_summaries,
-                [casefold_tags_for_index(t) for t in target_tags],
-            )
-
-        # Add system tags to the saved document in DocumentStore too
-        saved_doc = self._document_store.get(doc_coll, name)
-        if saved_doc:
-            saved_tags = dict(saved_doc.tags)
-            saved_tags["_saved_from"] = source_id
-            saved_tags["_saved_at"] = utc_now()
-            self._document_store.update_tags(doc_coll, name, saved_tags)
+        # Keep batches bounded even for long journals. Read the source head
+        # before promoting its replacement, and never delete target vectors.
+        for start in range(0, len(moves), 200):
+            batch = moves[start:start + 200]
+            old_ids = [old for old, *_ in batch if old is not None]
+            entries = {e["id"]: e for e in self._store.get_entries_full(chroma_coll, old_ids)}
+            obsolete = [old for old in old_ids if old != name]
+            ready, pending = [], []
+            for old, target, version, record, tag_map in batch:
+                key = f"{target}@v{version}" if version else target
+                entry = entries.get(old) or {}
+                metadata = {"tags": dict(tag_map)}
+                if version:
+                    metadata.update(base_id=target, version=version)
+                if entry.get("embedding") is None or entry.get("summary") != record.summary:
+                    obsolete.append(key)
+                    pending.append((key, doc_coll, record.summary, "reindex", metadata))
+                    continue
+                index_tags = dict(tag_map)
+                if version:
+                    index_tags.update(_base_id=target, _version=str(version))
+                ready.append((key, entry["embedding"], record.summary, casefold_tags_for_index(index_tags)))
+            if obsolete:
+                self._store.delete_entries(chroma_coll, list(dict.fromkeys(obsolete)))
+            if ready:
+                self._store.upsert_batch(chroma_coll, *(list(column) for column in zip(*ready)))
+            if pending:
+                self._pending_queue.enqueue_batch(pending)
 
         # If source was fully emptied and is 'now', recreate with defaults
         if new_source is None and source_id == NOWDOC_ID:

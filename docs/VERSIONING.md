@@ -101,12 +101,18 @@ This avoids unnecessary re-summarization during checkouts and branch switches. A
 
 ## Deleting and reverting
 
-`keep del` has revert semantics when versions exist:
+**Before v0.165.0, some releases removed all history on a bare `keep del ID`.** Check the CLI version before using this command to undo an edit.
 
 ```bash
-keep del ID                     # If versions exist: reverts to previous version
-                                # If no versions: removes item entirely
+keep del ID                 # Undo one edit. With no history, remove the note.
+keep del 'ID@V{1}'          # Remove only the previous archived version
+keep del 'ID@V{-1}'         # Remove only the oldest archived version
+keep del --permanent ID     # Remove the note and its entire history
 ```
+
+Quote selectors in the shell. Use the bare ID for the current version. An unknown note, an invalid selector, or a backend without undo support returns an error. Keep never retries an unconfirmed undo as a permanent deletion.
+
+Undo refreshes links and search for the restored note. Run `keep analyze ID` to create new analysis parts. The Python `Keeper.delete()` method and the `delete` flow still delete permanently by default.
 
 ## Pipe composition
 

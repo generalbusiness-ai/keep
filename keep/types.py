@@ -99,7 +99,7 @@ _FILE_URI_ENCODE_RE = re.compile(r'[\x00-\x1f\x7f\\`<>|;"\'%]')
 _PART_ID_RE = re.compile(r'@[pP]\{?\d+\}?$')
 
 # Version ref suffix: @V{N} (display format only — not stored in IDs)
-_VERSION_REF_RE = re.compile(r'@V\{(\d+)\}$')
+_VERSION_REF_RE = re.compile(r'@V\{(-?\d+)\}$')
 
 # Combined: any ref suffix (@V{N}, @P{N}, @p{N})
 _REF_SUFFIX_RE = re.compile(r'@([VvPp])\{?(\d+)\}?$')

@@ -16,5 +16,16 @@ class Delete:
         if not item_id:
             raise ValueError("delete requires id")
         delete_versions = bool(params.get("delete_versions", True))
-        context.delete(str(item_id), delete_versions=delete_versions)
-        return {"deleted": str(item_id)}
+        deleted = context.delete(str(item_id), delete_versions=delete_versions)
+        return {"deleted": str(item_id) if deleted else False}
+
+
+@action(id="undo")
+class Undo:
+    """Remove one version. Older hosts must reject this action, never delete all."""
+
+    def run(self, params: dict[str, Any], context) -> dict[str, Any]:
+        note_id = params.get("id")
+        if not note_id:
+            raise ValueError("undo requires id")
+        return context.undo(str(note_id))

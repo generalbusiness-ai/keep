@@ -838,10 +838,15 @@ class _EnvActionContext:
             raise NotImplementedError("move not available in read-only flow context")
         return self._env.move(name, source_id=source_id, tags=tags, only_current=only_current)
 
-    def delete(self, id: str, *, delete_versions: bool = True) -> None:
+    def undo(self, id: str) -> dict[str, Any]:
+        if not self._writable:
+            raise NotImplementedError("undo not available in read-only flow context")
+        return self._env.undo(id)
+
+    def delete(self, id: str, *, delete_versions: bool = True) -> bool:
         if not self._writable:
             raise NotImplementedError("delete not available in read-only flow context")
-        self._env.delete(id, delete_versions=delete_versions)
+        return self._env.delete(id, delete_versions=delete_versions)
 
     def resolve_prompt(
         self, prefix: str, doc_tags: dict[str, Any] | None = None,

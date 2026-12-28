@@ -197,9 +197,19 @@ Move versions from a source item into a named target.
 
 **Output:** `{"id": "project-notes", "summary": "..."}`
 
+### undo
+
+Use `undo` to remove one version. A bare ID restores the previous version, or removes the note if it has no history. A selector such as `journal@V{1}` removes just that archived version. The result includes the removed ID in `deleted` and a boolean `reverted`.
+
+```yaml
+- do: undo
+  with:
+    id: "journal"
+```
+
 ### delete
 
-Permanently delete an item and its version history.
+Permanently delete a note and, by default, its version history.
 
 ```yaml
 - do: delete
@@ -209,9 +219,10 @@ Permanently delete an item and its version history.
 
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
-| `id` | str | required | Item to delete |
+| `id` | str | required | Note to delete |
+| `delete_versions` | bool | true | Remove all archived versions |
 
-**Output:** `{"deleted": "old-item"}`
+The result contains the deleted ID or `{"deleted": false}` if the note was absent.
 
 ## Processing actions
 

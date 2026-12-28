@@ -28,6 +28,8 @@ keep flow move -p name=auth-string -p tags='{"project":"myapp"}'
 keep flow move -p name=quick-snap -p only_current=true
 ```
 
+The source and destination must be different notes. A move to an existing note archives its current version before appending the incoming history. When a move leaves an earlier version at the source, search and links reflect that version. Reanalyze any changed note to rebuild its parts.
+
 ## How it works
 
 1. Versions are moved from the source to the named target

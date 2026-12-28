@@ -119,7 +119,8 @@ class FlowRuntimeEnv(Protocol):
         remove_values: dict[str, Any] | None = None,
     ) -> Any: ...
 
-    def delete(self, id: str, *, delete_versions: bool = True) -> None: ...
+    def delete(self, id: str, *, delete_versions: bool = True) -> bool: ...
+    def undo(self, id: str) -> dict[str, Any]: ...
 
     def enqueue_task(
         self,
@@ -379,11 +380,14 @@ class LocalFlowEnvironment:
             mover = self._keeper.move
         return mover(name, source_id=source_id, tags=tags, only_current=only_current)
 
-    def delete(self, id: str, *, delete_versions: bool = True) -> None:
+    def undo(self, id: str) -> dict[str, Any]:
+        return self._keeper._undo_direct(id)
+
+    def delete(self, id: str, *, delete_versions: bool = True) -> bool:
         deleter = getattr(self._keeper, "_delete_direct", None)
         if deleter is None:
             deleter = self._keeper.delete
-        deleter(id, delete_versions=delete_versions)
+        return deleter(id, delete_versions=delete_versions)
 
     def resolve_meta(self, id: str, *, limit_per_doc: int = 3) -> dict[str, list[Any]]:
         return self._keeper.resolve_meta(id, limit_per_doc=limit_per_doc)

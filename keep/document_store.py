@@ -2360,7 +2360,9 @@ class DocumentStore:
         with self._lock:
             self._execute("BEGIN IMMEDIATE")
             try:
-                # Validate source
+                # Writing the target and later deleting the same source loses the head.
+                if source_id == target_id:
+                    raise ValueError("Source and destination must be different notes")
                 source = self._get_unlocked(collection, source_id)
                 if source is None:
                     raise ValueError(f"Source document '{source_id}' not found")
@@ -2447,16 +2449,18 @@ class DocumentStore:
                 target_current = extracted[-1]  # newest
                 target_history = extracted[:-1]  # older ones
 
-                # Insert or update target current in documents table
+                # A current head has a full content hash. Archived versions
+                # carry only the short hash, so never retain another head's.
                 self._execute("""
                     INSERT OR REPLACE INTO documents
-                    (id, collection, summary, tags_json, created_at, updated_at, content_hash, accessed_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, collection, summary, tags_json, created_at, updated_at,
+                     content_hash, content_hash_full, accessed_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     target_id, collection, target_current.summary,
                     json.dumps(normalize_tag_map(target_current.tags), ensure_ascii=False),
                     existing_target.created_at if existing_target else target_current.created_at,
-                    now, target_current.content_hash, now,
+                    now, target_current.content_hash, source.content_hash_full if current_matches else None, now,
                 ))
 
                 # Insert target version history with sequential numbering
@@ -2482,7 +2486,7 @@ class DocumentStore:
                         self._execute("""
                             UPDATE documents
                             SET summary = ?, tags_json = ?, updated_at = ?,
-                                content_hash = ?, accessed_at = ?
+                                content_hash = ?, content_hash_full = NULL, accessed_at = ?
                             WHERE id = ? AND collection = ?
                         """, (
                             promote.summary,

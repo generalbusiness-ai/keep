@@ -126,7 +126,9 @@ keep list -a                         # Include system notes
 keep list "file:///"                 # Filter by ID prefix
 
 # Remove
-keep del ID                          # Remove note or revert to previous version
+keep del ID                          # Undo one edit or remove an unversioned note
+keep del 'ID@V{1}'                   # Remove just the previous archived version
+keep del --permanent ID              # Remove the note and all its history
 
 # Analyze (skips if parts are already current)
 keep analyze ID                      # Decompose into parts (background)

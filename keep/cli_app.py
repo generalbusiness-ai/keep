@@ -7,6 +7,7 @@ import/export.
 """
 
 import atexit
+import http.client
 import json
 import mimetypes
 import os
@@ -769,13 +770,14 @@ def _daemon_request(method: str, port: int, path: str, body: dict | None = None)
     """Make one daemon request using the shared daemon-client retry policy."""
     if _is_remote_port(port):
         return _remote_request(method, path, body)
-    return _daemon_client.http_request_with_discovery_retry(
-        method,
-        port,
-        path,
-        body,
-        store_override=_global_store,
-    )
+    try:
+        return _daemon_client.http_request_with_discovery_retry(
+            method, port, path, body, store_override=_global_store,
+        )
+    except (OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
+        hint = "" if method == "GET" else " Check the note before retrying. The request may have completed."
+        typer.echo(f"Error: daemon did not confirm the request ({exc}).{hint}", err=True)
+        raise typer.Exit(1) from exc
 
 
 def _remote_request(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
@@ -1075,6 +1077,21 @@ def _date(tags: dict) -> str:
         if val:
             return local_date(val)
     return ""
+
+
+def _required_flow_binding(resp: dict, key: str) -> dict:
+    """A finished flow may still have failed its required action."""
+    for field in ("data", "bindings"):
+        data = resp.get(field) or {}
+        value = data.get(key) if isinstance(data, dict) else None
+        if isinstance(value, dict):
+            if not value.get("error") and resp.get("status", "done") == "done":
+                return value
+            if value.get("error"):
+                typer.echo(f"Error: {value['error']}", err=True)
+                raise typer.Exit(1)
+    typer.echo(f"Error: {_daemon_error_message(resp, 'No confirmed result for ' + key)}", err=True)
+    raise typer.Exit(1)
 
 
 def _flow_items(resp: dict) -> list[dict]:
@@ -2059,24 +2076,45 @@ def tag_update_alias(
     tag(ids=ids, tags=tags, remove=remove, json_output=json_output)
 
 
+PermanentFlag = Annotated[bool, typer.Option("--permanent", help="Delete the note and all archived versions.")]
+
+
 @app.command("del")
 def delete_cmd(
-    id: Annotated[list[str], typer.Argument(help="Item ID(s)")],
+    id: Annotated[list[str], typer.Argument(help="Note ID or ID@V{N}")],
+    permanent: PermanentFlag = False,
 ):
-    """Delete the current version of note(s), or a specific version."""
+    """Delete one version. A bare ID restores the previous edit if available."""
+    if permanent and any("@V{" in target for target in id):
+        typer.echo("Error: --permanent requires a bare note ID.", err=True)
+        raise typer.Exit(1)
     port = _get_port()
-    for item_id in id:
-        data = _delete(port, f"/v1/notes/{_q(item_id)}")
-        if data.get("deleted"):
-            typer.echo(f"{item_id} deleted.")
+    failed = False
+    for target in dict.fromkeys(id):
+        if permanent:
+            result = _delete(port, f"/v1/notes/{_q(target)}")
         else:
-            typer.echo(f"{item_id} not found.", err=True)
+            # A distinct state makes an older server fail closed. Never fall
+            # back to DELETE, which also removes all archived versions.
+            response = _post(port, "/v1/flow", {"state": "undo", "params": {"id": target}})
+            result = _required_flow_binding(response, "result")
+        if result.get("deleted"):
+            message = "reverted to the previous version" if result.get("reverted") else "deleted"
+            typer.echo(f"{target} {message}.")
+        else:
+            typer.echo(f"{target} not found.", err=True)
+            failed = True
+    if failed:
+        raise typer.Exit(1)
 
 
 @app.command("delete", hidden=True)
-def delete_alias(id: Annotated[list[str], typer.Argument(help="Item ID(s)")]):
+def delete_alias(
+    id: Annotated[list[str], typer.Argument(help="Note ID or ID@V{N}")],
+    permanent: PermanentFlag = False,
+):
     """Alias for 'del'."""
-    delete_cmd(id=id)
+    delete_cmd(id=id, permanent=permanent)
 
 
 @app.command()
@@ -2184,16 +2222,20 @@ def list_cmd(
 
 @app.command()
 def move(
-    name: Annotated[str, typer.Argument(help="Target collection name")],
-    source: Annotated[str, typer.Option("--source", help="Source item ID")] = "now",
+    name: Annotated[str, typer.Argument(help="Destination note ID")],
+    source: Annotated[str, typer.Option("--source", help="Source note ID")] = "now",
     json_output: JsonFlag = False,
 ):
-    """Move versions from now (or another item) into a named item."""
+    """Move versions from now or another note into a named note."""
     port = _get_port()
     data = _post(port, "/v1/flow", {
         "state": "move", "params": {"name": name, "source": source},
     })
-    typer.echo(f"Moved to {name}.")
+    moved = _required_flow_binding(data, "moved")
+    if not moved.get("id"):
+        typer.echo("Error: the service did not confirm the move.", err=True)
+        raise typer.Exit(1)
+    typer.echo(json.dumps(moved, indent=2) if _is_json(json_output) else f"Moved to {name}.")
 
 
 @app.command()

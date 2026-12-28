@@ -598,12 +598,10 @@ class ChromaStore:
                 self._check_freshness()
                 coll = self._get_collection(collection)
 
-                # Check existence first
-                existing = coll.get(ids=[id])
-                if not existing["ids"]:
-                    return False
-
-                coll.delete(ids=[id])
+                # A deferred head may have indexed parts or history already.
+                found = bool(coll.get(ids=[id], include=[])["ids"])
+                if found:
+                    coll.delete(ids=[id])
 
                 if delete_versions:
                     # Delete all versioned copies and parts
@@ -615,11 +613,13 @@ class ChromaStore:
                         )
                         if related["ids"]:
                             coll.delete(ids=related["ids"])
+                            found = True
                     except ValueError:
                         pass  # Metadata filter may fail if no related entries exist
 
-                self._bump_epoch()
-                return True
+                if found:
+                    self._bump_epoch()
+                return found
 
     def update_summary(self, collection: str, id: str, summary: str) -> bool:
         """Update just the summary of an existing item.

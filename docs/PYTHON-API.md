@@ -253,14 +253,14 @@ kp.get_context(id,
 #### Deletion
 
 ```python
-# Delete item and its versions
+# Permanently delete the note and its versions. Returns False when absent.
 kp.delete(id) → bool
 kp.delete(id, delete_versions=False) → bool  # Keep version history
 
 # Delete a specific version
 kp.delete_version(id, offset=1) → bool  # offset: 1=previous, 2=two ago, etc.
 
-# Revert to previous version (if history exists)
+# Undo one edit, or remove the note if it has no history. This matches keep del.
 kp.revert(id) → Item | None
 ```
 
