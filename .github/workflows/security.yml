@@ -90,8 +90,9 @@ jobs:
           #   (Trail of Bits / OpenAI); the maintainer has not responded and
           #   NO patched release exists (3.13.0, the latest, is affected, and
           #   older versions are too, so there is nothing to bump to).
-          #   keep never imports orjson. It is only a transitive dependency of
-          #   chromadb and langsmith (langchain extra). chromadb calls
+          #   keep never imports orjson. chromadb and langsmith depend on it.
+          #   Keep constrains it to 3.11.x to exclude PYSEC-2026-4404 in new
+          #   installs. Recheck that ceiling with these ignores. chromadb calls
           #   orjson.loads/dumps only in its HTTP server and HttpClient, and
           #   keep uses only the embedded PersistentClient. langsmith uses it
           #   to serialize trace data, and keep never enables LangSmith
@@ -111,12 +112,20 @@ jobs:
           #   as that release is out.
           #   For orjson, drop the three ignores once a patched orjson (or a
           #   chromadb/langsmith release that drops orjson) is available.
-          pip-audit -r /tmp/requirements.txt --disable-pip --desc \
-            --ignore-vuln CVE-2026-45829 \
-            --ignore-vuln CVE-2026-45830 \
-            --ignore-vuln CVE-2026-45831 \
-            --ignore-vuln CVE-2026-45833 \
-            --ignore-vuln CVE-2026-111182 \
-            --ignore-vuln CVE-2026-111189 \
-            --ignore-vuln CVE-2026-120506 \
-            --ignore-vuln CVE-2026-137940
+          # Wheels publish dependency ranges. Audit today's resolution too,
+          # since it can differ from the locked versions tested above.
+          uv pip compile pyproject.toml --python-version=3.12 --all-extras \
+            --no-annotate --no-header --generate-hashes --quiet -o /tmp/keep-fresh.txt
+          audit_keep_packages() {
+            pip-audit -r "$1" --disable-pip --desc \
+              --ignore-vuln CVE-2026-45829 \
+              --ignore-vuln CVE-2026-45830 \
+              --ignore-vuln CVE-2026-45831 \
+              --ignore-vuln CVE-2026-45833 \
+              --ignore-vuln CVE-2026-111182 \
+              --ignore-vuln CVE-2026-111189 \
+              --ignore-vuln CVE-2026-120506 \
+              --ignore-vuln CVE-2026-137940
+          }
+          audit_keep_packages /tmp/requirements.txt
+          audit_keep_packages /tmp/keep-fresh.txt

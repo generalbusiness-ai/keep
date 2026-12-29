@@ -57,6 +57,10 @@ wrong rather than deferring it.
      --ignore-vuln CVE-2026-120506 \
      --ignore-vuln CVE-2026-137940
    ```
+   Also run the workflow's `uv pip compile` step and repeat the same audit on
+   `/tmp/keep-fresh.txt`. A new installation resolves the ranges published
+   in the wheel and can select versions outside the lockfile.
+
    Recheck each exception against current upstream advisories before release.
    Remove exceptions when fixes become available and raise the affected
    dependency floors. Check GitHub CI and available security alerts, resolve

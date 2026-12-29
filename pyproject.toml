@@ -25,6 +25,10 @@ classifiers = [
 
 dependencies = [
     "chromadb>=1.5,<2.0",
+    # ChromaDB pulls in orjson. Fresh installs otherwise select versions
+    # affected by PYSEC-2026-4404 (3.12.0 through 3.13.0). Revisit the
+    # ceiling when a patched release ships. The lock already uses 3.11.7.
+    "orjson>=3.11.7,<3.12",
     "pyyaml>=6.0",
     "typer>=0.9",
     "tomli-w>=1.0",
