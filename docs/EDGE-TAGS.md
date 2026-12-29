@@ -173,7 +173,7 @@ tags:
   _when: "'email' in item.tags.type"
 ```
 
-This prevents spurious edges when a tag key means different things in different content types (e.g. `sender` in an email vs. a generic attribution).
+The condition matches `type=email` and repeated `type` tags that include `email`. It skips `type=email-thread` and notes without `type`. Changing `type` can create or remove the link even if `sender` stays the same. Keep checks each saved version against its own tags and summary. When upgrading to 0.165.0, allow the daemon to rebuild conditional links in the background.
 
 ## See Also
 

@@ -160,6 +160,34 @@ def test_schema_migration_registry_covers_every_version(tmp_path):
     assert versions == list(range(1, SCHEMA_VERSION + 1))
 
 
+def test_v17_refreshes_only_conditional_links(tmp_path):
+    """A completed v16 backfill can contain stale current and version links."""
+    path = tmp_path / "links.db"
+    with DocumentStore(path) as store:
+        for coll in ("c", "other"):
+            tags = {"_inverse": "sent_by"}
+            if coll == "c":
+                tags["_when"] = "'email' in item.tags.type"
+            store.upsert(coll, ".tag/sender", "Sender", tags)
+            store.upsert(coll, "msg", "Original", {"sender": "alice", "type": "email"})
+            store.upsert(coll, "msg", "Edited", {"sender": "alice", "type": "email"})
+            store.upsert_edge(coll, "msg", "sender", "alice", "sent_by", "2025")
+            store.upsert_backfill(coll, "sender", "sent_by", completed="2025")
+            assert store.get_forward_version_edges(coll, "msg")
+        store._conn.execute("DROP TABLE import_state")
+        store._conn.execute("PRAGMA user_version = 16")
+        store._conn.commit()
+
+    with DocumentStore(path) as store:
+        assert not store.backfill_exists("c", "sender")
+        assert not store.get_forward_edges("c", "msg")
+        assert not store.get_forward_version_edges("c", "msg")
+        assert store.get("c", "msg").tags["sender"] == "alice"
+        assert store.get_backfill_status("other", "sender") == "2025"
+        assert store.get_forward_edges("other", "msg")
+        assert store.get_forward_version_edges("other", "msg")
+
+
 class TestMigrationV0ToV3:
     """Fresh v0 database → should migrate to v3 with all features."""
 

@@ -1381,6 +1381,8 @@ class BackgroundProcessingMixin:
                 break
             offset += len(docs)
             for doc in docs:
+                if doc.id.startswith("."):
+                    continue  # System notes cannot be edge sources.
                 # Evaluate _when condition against source note
                 if when_source:
                     item_ctx = build_item_context(
@@ -1390,21 +1392,20 @@ class BackgroundProcessingMixin:
                         content_type=doc.tags.get("_content_type", ""),
                         uri=doc.tags.get("_source_uri", ""),
                     )
-                    if not eval_when_predicate(when_source, item_ctx):
+                    if not eval_when_predicate(when_source, item_ctx, cache=self._cel_cache):
                         continue  # source doesn't meet condition
 
                 for raw_target in tag_values(doc.tags, predicate):
                     if not raw_target:
                         continue
                     try:
-                        target_id = normalize_id(raw_target)
+                        # Use the same canonical target for labeled links as put().
+                        target_id, label = self._normalize_valid_edge_target(raw_target)
                     except ValueError:
                         logger.warning(
                             "Skipping invalid backfill edge target %r for %s:%s",
                             raw_target, doc.id, predicate,
                         )
-                        continue
-                    if target_id.startswith("."):
                         continue
                     # Auto-vivify target (doc store only -- embedding via reindex queue)
                     if not self._document_store.exists(doc_coll, target_id):
@@ -1422,6 +1423,7 @@ class BackgroundProcessingMixin:
                                 "_created": reference_created,
                                 "_updated": now,
                                 "_source": "auto-vivify",
+                                **({"name": label} if label else {}),
                             },
                             created_at=reference_created,
                             queue_background_tasks=True,

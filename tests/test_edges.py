@@ -976,6 +976,45 @@ class TestConditionalEdges:
         assert "sent_by" in ctx.edges
         assert ctx.edges["sent_by"][0].source_id == "email1"
 
+    def test_conditional_edge_matches_whole_values_across_edits(self, kp):
+        """Reuse the same rule as a tag grows into a list and shrinks again."""
+        self._create_tagdoc(kp, "sender", "sent_by", when="'email' in item.tags.type")
+
+        def write(kinds):
+            kp.put(content=f"Message {kinds}", id="msg", summary="Message",
+                   tags={"sender": "alice", "type": kinds})
+
+        write("email-thread")
+        assert kp.get("alice") is None
+        write(["report", "email"])
+        assert kp.get_context("alice").edges["sent_by"][0].source_id == "msg"
+        write("email-thread")
+        assert "sent_by" not in kp.get_context("alice").edges
+
+    def test_changing_only_when_rebuilds_labeled_links(self, kp):
+        """A changed rule applies to notes already using this edge tag."""
+        coll = kp._resolve_doc_collection()
+        self._create_tagdoc(kp, "sender", "sent_by")
+        for kind in ("letter", "email"):
+            kp.put(content=kind, id=kind, summary=kind,
+                   tags={"sender": "[[alice|Alice]]", "type": kind})
+        store = kp._document_store
+        store.upsert_backfill(coll, "sender", "sent_by", completed="done")
+        old = store.get(coll, ".tag/sender").tags
+        condition = "'email' in item.tags.type"
+        kp._process_tagdoc_inverse_change(
+            ".tag/sender", {**old, "_when": condition}, old, coll,
+        )
+        self._create_tagdoc(kp, "sender", "sent_by", when=condition)
+        assert store.get_backfill_status(coll, "sender") is None
+        kp._flush_edge_backfill(coll)
+        assert store.get_backfill_status(coll, "sender")
+        assert [row[:2] for row in store.get_inverse_edges(coll, "alice")] == [
+            ("sent_by", "email"),
+        ]
+        assert store.get_forward_edges(coll, "letter") == []
+        assert len(store.get_forward_edges(coll, "email")) == 1
+
     def test_conditional_edge_skipped_when_condition_not_met(self, kp):
         """No edge when source note does not meet _when condition."""
         self._create_tagdoc(kp, "sender", "sent_by",

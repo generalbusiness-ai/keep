@@ -1520,6 +1520,24 @@ class DocumentStore:
             )
         """)
 
+        # Older clients could mark a conditional backfill complete even
+        # after skipping scalar tags, and archived links ignored _when.
+        # Invalidate only derived rows. The regular tag-definition scan
+        # schedules a rebuild from the original notes after upgrade.
+        conditional = self._execute("""
+            SELECT collection, SUBSTR(id, 6) AS predicate FROM documents
+            WHERE id GLOB '.tag/*' AND INSTR(SUBSTR(id, 6), '/') = 0
+              AND json_valid(tags_json)
+              AND json_extract(tags_json, '$._inverse') != ''
+              AND json_extract(tags_json, '$._when') != ''
+        """).fetchall()
+        for row in conditional:
+            for table in ("edges", "version_edges", "edge_backfill"):
+                self._execute(
+                    f"DELETE FROM {table} WHERE collection = ? AND predicate = ?",
+                    (row["collection"], row["predicate"]),
+                )
+
     def _recover_malformed(self) -> None:
         """Attempt to recover a malformed SQLite database.
 
@@ -1795,25 +1813,29 @@ class DocumentStore:
             current.content_hash,
             current.updated_at,  # Use updated_at as the version's timestamp
         ))
-        self._materialize_version_edges_for_version_unlocked(
-            collection=collection,
-            source_id=id,
-            version=next_version,
-            tags=version_tags,
-            created=current.updated_at or self._now(),
+        # Versions can be re-used after an undo. Never leave links from the
+        # discarded version when the replacement has different tags.
+        self._execute(
+            "DELETE FROM version_edges WHERE collection = ? AND source_id = ? AND version = ?",
+            (collection, id, next_version),
+        )
+        self._insert_version_edges_unlocked(
+            collection, id, next_version, version_tags, current.summary,
+            current.updated_at or self._now(), self._edge_predicate_map_unlocked(collection),
         )
 
         return next_version
 
-    def _edge_predicate_map_unlocked(self, collection: str) -> dict[str, str]:
-        """Return predicate -> inverse for edge-enabled tags in *collection*."""
-        mapping: dict[str, str] = {}
+    def _edge_predicate_map_unlocked(self, collection: str) -> dict[str, tuple[str, str]]:
+        """Return inverse names and optional conditions for edge-enabled tags."""
+        mapping: dict[str, tuple[str, str]] = {}
 
         # Source of truth: tagdocs with _inverse.
         rows = self._execute(
             """
             SELECT SUBSTR(id, 6) AS predicate,
-                   CAST(json_extract(tags_json, '$._inverse') AS TEXT) AS inverse
+                   CAST(json_extract(tags_json, '$._inverse') AS TEXT) AS inverse,
+                   CAST(json_extract(tags_json, '$._when') AS TEXT) AS condition
             FROM documents
             WHERE collection = ?
               AND id LIKE '.tag/%'
@@ -1826,7 +1848,7 @@ class DocumentStore:
             pred = row["predicate"]
             inv = row["inverse"]
             if pred and inv:
-                mapping[pred] = inv
+                mapping[pred] = (inv, row["condition"] or "")
 
         # Compatibility: fall back to existing backfill/edge rows.
         rows = self._execute(
@@ -1841,7 +1863,7 @@ class DocumentStore:
             pred = row["predicate"]
             inv = row["inverse"]
             if pred and inv and pred not in mapping:
-                mapping[pred] = inv
+                mapping[pred] = (inv, "")
 
         rows = self._execute(
             """
@@ -1855,7 +1877,7 @@ class DocumentStore:
             pred = row["predicate"]
             inv = row["inverse"]
             if pred and inv and pred not in mapping:
-                mapping[pred] = inv
+                mapping[pred] = (inv, "")
 
         return mapping
 
@@ -1872,33 +1894,35 @@ class DocumentStore:
         except ValueError:
             return None
 
-    def _materialize_version_edges_for_version_unlocked(
+    def _insert_version_edges_unlocked(
         self,
-        *,
         collection: str,
         source_id: str,
         version: int,
         tags: dict[str, Any],
+        summary: str,
         created: str,
-    ) -> None:
-        """Materialize version edge rows for one archived version."""
-        predicate_map = self._edge_predicate_map_unlocked(collection)
-        self._execute(
-            """
-            DELETE FROM version_edges
-            WHERE collection = ? AND source_id = ? AND version = ?
-            """,
-            (collection, source_id, version),
-        )
-        if not predicate_map:
-            return
-
-        for key in tags:
-            if key.startswith("_"):
+        predicates: dict[str, tuple[str, str]],
+        cache: dict[str, Any] | None = None,
+    ) -> int:
+        """Use the same archived note and rules for writes, restores and backfills."""
+        if source_id.startswith("."):
+            return 0
+        inserted = 0
+        # Backfills select one tag across many notes. Archives usually have
+        # fewer tags than there are edge definitions in the collection.
+        for key in (tags if len(tags) < len(predicates) else predicates):
+            if key.startswith("_") or key not in tags or key not in predicates:
                 continue
-            inverse = predicate_map.get(key)
-            if not inverse:
-                continue
+            inverse, when = predicates[key]
+            if when:
+                context = build_item_context(
+                    id=source_id, tags=tags, summary=summary or "",
+                    content_type=tags.get("_content_type", ""),
+                    uri=tags.get("_source_uri", ""),
+                )
+                if not eval_when_predicate(when, context, cache=cache):
+                    continue
             for value in tag_values(tags, key):
                 target_id = self._version_edge_target_id(value)
                 if not target_id:
@@ -1911,54 +1935,37 @@ class DocumentStore:
                     """,
                     (collection, source_id, version, key, target_id, inverse, created),
                 )
+                inserted += 1
+        return inserted
 
     def _rebuild_version_edges_for_source_unlocked(
-        self, collection: str, source_id: str
+        self, collection: str, source_id: str,
+        predicates: dict[str, tuple[str, str]] | None = None,
     ) -> None:
-        """Rebuild all materialized version edges for one source document."""
+        """Rebuild all materialized version edges for one source note."""
         self._execute(
             "DELETE FROM version_edges WHERE collection = ? AND source_id = ?",
             (collection, source_id),
         )
-        predicate_map = self._edge_predicate_map_unlocked(collection)
-        if not predicate_map:
+        if predicates is None:
+            predicates = self._edge_predicate_map_unlocked(collection)
+        if not predicates:
             return
-
         rows = self._execute(
             """
-            SELECT version, tags_json, created_at
+            SELECT version, tags_json, summary, created_at
             FROM document_versions
             WHERE collection = ? AND id = ?
             """,
             (collection, source_id),
-        ).fetchall()
-        # This used to be a pure-SQL INSERT...SELECT path, but version-edge
-        # targets can now be labeled refs. We have to parse_ref() each value in
-        # Python before storing the canonical target_id.
+        )
+        cache: dict[str, Any] = {}
         for row in rows:
-            tags = _load_tags_json(row["tags_json"])
-            for key in tags:
-                if key.startswith("_"):
-                    continue
-                inverse = predicate_map.get(key)
-                if not inverse:
-                    continue
-                for value in tag_values(tags, key):
-                    target_id = self._version_edge_target_id(value)
-                    if not target_id:
-                        continue
-                    self._execute(
-                        """
-                        INSERT OR REPLACE INTO version_edges
-                            (collection, source_id, version, predicate, target_id, inverse, created)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            collection, source_id, row["version"], key,
-                            target_id, inverse, row["created_at"],
-                        ),
-                    )
-    
+            self._insert_version_edges_unlocked(
+                collection, source_id, row["version"], _load_tags_json(row["tags_json"]),
+                row["summary"], row["created_at"], predicates, cache,
+            )
+
     def update_summary(self, collection: str, id: str, summary: str) -> bool:
         """Update just the summary of an existing document.
         
@@ -4320,10 +4327,14 @@ class DocumentStore:
                         ))
                         part_count += 1
 
-                for source_id in touched_with_versions:
-                    self._rebuild_version_edges_for_source_unlocked(
-                        collection, source_id,
-                    )
+                if touched_with_versions:
+                    # All tag definitions are loaded now. Reuse the same
+                    # snapshot instead of scanning the collection per note.
+                    predicates = self._edge_predicate_map_unlocked(collection)
+                    for source_id in touched_with_versions:
+                        self._rebuild_version_edges_for_source_unlocked(
+                            collection, source_id, predicates,
+                        )
 
                 if replace or doc_count:
                     # Publish cache invalidation in the same transaction. A
@@ -4570,44 +4581,15 @@ class DocumentStore:
                     WHERE collection = ?
                     """,
                     (collection,),
-                ).fetchall()
+                )
+                predicates = {predicate: (inverse, when_source)}
+                cache: dict[str, Any] = {}
                 inserted = 0
                 for row in rows:
-                    tags = _load_tags_json(row["tags_json"])
-
-                    # Evaluate _when condition against this version's tags
-                    if when_source:
-                        item_ctx = build_item_context(
-                            id=row["id"],
-                            tags=tags,
-                            summary=row["summary"] or "",
-                            content_type=tags.get("_content_type", ""),
-                            uri=tags.get("_source_uri", ""),
-                        )
-                        if not eval_when_predicate(when_source, item_ctx):
-                            continue
-
-                    for value in tag_values(tags, predicate):
-                        target_id = self._version_edge_target_id(value)
-                        if not target_id:
-                            continue
-                        self._execute(
-                            """
-                            INSERT OR REPLACE INTO version_edges
-                                (collection, source_id, version, predicate, target_id, inverse, created)
-                            VALUES (?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                collection,
-                                row["id"],
-                                row["version"],
-                                predicate,
-                                target_id,
-                                inverse,
-                                row["created_at"],
-                            ),
-                        )
-                        inserted += 1
+                    inserted += self._insert_version_edges_unlocked(
+                        collection, row["id"], row["version"], _load_tags_json(row["tags_json"]),
+                        row["summary"], row["created_at"], predicates, cache,
+                    )
                 self._conn.commit()
                 return inserted
             except Exception:

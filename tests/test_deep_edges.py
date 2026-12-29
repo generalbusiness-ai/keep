@@ -127,6 +127,32 @@ class TestInverseVersionEdges:
         rows = store.get_inverse_version_edges("c", "Joanna")
         assert any(inv == "said" and src == "doc-x" for inv, src, _ in rows)
 
+    def test_conditional_links_agree_on_archive_rebuild_and_backfill(self, store):
+        """Only versions matching the tag rule can contribute historical links."""
+        condition = "'email' in item.tags.type && item.summary.startsWith('Received')"
+        store.upsert("c", ".tag/sender", summary="",
+                     tags={"_inverse": "sent_by", "_when": condition})
+        for i, (summary, kind) in enumerate([
+            ("Received letter", "letter"),
+            ("Received mail", ["email", "report"]),
+            ("Sent mail", "email"),
+            ("Latest", "letter"),
+        ]):
+            store.upsert("c", "msg", summary=summary,
+                         tags={"sender": f"[[user{i}|Alias]]", "type": kind})
+
+        def links():
+            return [row[:3] for row in store.get_forward_version_edges("c", "msg")]
+
+        expected = [(2, "sender", "user1")]
+        assert links() == expected
+        store.rebuild_version_edges_for_source("c", "msg")
+        assert links() == expected
+        assert store.backfill_version_edges_for_predicate(
+            "c", "sender", "sent_by", when_source=condition,
+        ) == 1
+        assert links() == expected
+
     def test_inverse_version_edges_are_case_sensitive(self, store):
         store.upsert("c", ".tag/speaker", summary="", tags={"_inverse": "said"})
         store.upsert("c", "doc-x", summary="Joanna mentioned hiking",

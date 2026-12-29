@@ -473,6 +473,27 @@ rules:
         assert evaluate_state_doc(doc, {"item": {"roles": ["admin", "user"]}}).terminal == "done"
         assert evaluate_state_doc(doc, {"item": {"roles": ["user"]}}).terminal == "stopped"
 
+    def test_tag_membership_preserves_scalar_access_and_quoted_text(self, caplog):
+        """Membership accepts a scalar or a list without changing other uses."""
+        body = """
+match: sequence
+rules:
+  - when: >-
+      'email' in item.tags.type && item.tags.type == 'email'
+      && 'blue' in item.tags["color-name"]
+      && 'type' in item.tags && item.summary == "in item.tags.type"
+    return: done
+  - return: stopped
+"""
+        doc = parse_state_doc("test", body)
+        tags = {"type": "email", "color-name": ["green", "blue"]}
+        ctx = {"item": {"tags": tags, "summary": "in item.tags.type"}}
+        assert evaluate_state_doc(doc, ctx).terminal == "done"
+        assert tags["type"] == "email"
+        tags["color-name"] = "blue-green"
+        assert evaluate_state_doc(doc, ctx).terminal == "stopped"
+        assert "Predicate eval error" not in caplog.text
+
     def test_predicate_error_treated_as_false(self):
         body = """
 match: sequence

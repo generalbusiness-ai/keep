@@ -8,6 +8,8 @@ state transitions.
 from __future__ import annotations
 
 import logging
+import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -92,21 +94,45 @@ class EvalResult:
 import cel as _cel
 
 
-def _compile_predicate(source: str) -> Any:
-    """Compile a CEL predicate string into a reusable program."""
-    return _cel.compile(source)
+# A single tag value is stored as a string. CEL 0.5 did substring searches
+# for "in" on strings, and later releases reject it. Only adapt a direct
+# membership operand, leaving equality, map tests, calls and literals alone.
+# Consume strings and comments first so examples inside them stay verbatim.
+_TAG_MEMBERSHIP = re.compile(
+    r"""//[^\n]*|(?P<quote>'''|\"\"\"|'|")(?:\\.|(?!(?P=quote))[^\\])*(?P=quote)"""
+    r"""|\bin\s+(?P<tag>item\s*\.\s*tags\s*(?:\.\s*[a-zA-Z_]\w*"""
+    r"""|\[\s*(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")\s*\]))"""
+    r"""(?=\s*(?:$|[)\]},?:<>=!&|]|//))"""
+)
+
+
+def _membership_values(value: Any) -> Any:
+    """Give CEL one whole value for scalar tags, preserving lists and maps."""
+    return [value] if isinstance(value, str) else value
+
+
+def _compile_predicate(source: str) -> Callable[[dict[str, Any]], Any]:
+    """Compile once and bind the tag adapter only to predicates that need it."""
+    def adapt(match: re.Match) -> str:
+        tag = match["tag"]
+        return f"in _keepTagValues({tag})" if tag else match[0]
+
+    expression = _TAG_MEMBERSHIP.sub(adapt, source) if "tags" in source else source
+    execute = _cel.compile(expression).execute
+    if expression == source:
+        return execute
+    return lambda context: execute({**context, "_keepTagValues": _membership_values})
 
 
 def _eval_predicate(program: Any, context: dict[str, Any], source: str = "") -> bool:
     """Evaluate a compiled CEL predicate against a context dict."""
     try:
-        result = program.execute(context)
+        result = program(context)
     except Exception as exc:
         # CEL raises for absent map keys, but `when:` predicates are filters:
         # a note missing the referenced tag simply does not match the rule.
-        # NOTE: substring match tracks the cel library's error wording —
-        # revisit if the upstream message format changes.
-        if "No such key:" in str(exc):
+        # Current CEL uses KeyError. The older 0.5 evaluator used ValueError.
+        if isinstance(exc, KeyError) or "No such key:" in str(exc):
             logger.debug("Predicate missing key in %r: %s", source or "<unknown>", exc)
             return False
         logger.warning("Predicate eval error in %r: %s", source or "<unknown>", exc)
@@ -139,8 +165,6 @@ def _resolve_template(value: Any, context: dict[str, Any]) -> Any:
                 logger.debug("Template reference %r resolved to None", path)
             return resolved
         # Mixed template: interpolate each {ref}
-        import re
-
         def _replace(match: re.Match) -> str:
             resolved = _resolve_path(match.group(1).strip(), context)
             return str(resolved) if resolved is not None else ""
@@ -631,7 +655,7 @@ def _eval_all(
     if doc.post:
         for rule in doc.post:
             if rule.when is not None:
-                if not _eval_predicate(rule.when, eval_ctx):
+                if not _eval_predicate(rule.when, eval_ctx, rule.when_source):
                     continue
             if rule.return_status is not None:
                 if rule.return_with:

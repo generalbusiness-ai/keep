@@ -2608,6 +2608,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         edges_to_delete: list[tuple[str, str, str]] = []  # (source_id, predicate, target_id)
         edges_to_add: list[tuple[str, str, str, str, str]] = []  # (source_id, predicate, target_id, inverse, created)
         backfill_checks: list[tuple[str, str]] = []  # (predicate, inverse)
+        existing_links: set[tuple[str, str]] | None = None
         target_name_updates: dict[str, list[str]] = {}
 
         def _queue_target_name(target_id: str, label: str | None) -> None:
@@ -2652,7 +2653,12 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
 
             if when_allows_creation:
                 removed_values = [v for v in previous_values if v not in current_value_set]
-                added_values = [v for v in current_values if v not in previous_value_set]
+                # A different tag or the summary may now satisfy _when even
+                # when the target is unchanged. Check stored links lazily to
+                # avoid another stub write on every edit of a matching note.
+                added_values = [
+                    v for v in current_values if when_source or v not in previous_value_set
+                ]
             else:
                 # _when is false: delete ALL edges for this key (previous
                 # AND current values) and create nothing.
@@ -2677,6 +2683,14 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
                 except ValueError:
                     logger.debug("Skipping invalid edge target for tag %r: %r", key, current_value)
                     continue
+                if when_source and current_value in previous_value_set:
+                    if existing_links is None:
+                        existing_links = {
+                            (predicate, target)
+                            for predicate, target, _ in self._document_store.get_forward_edges(doc_coll, id)
+                        }
+                    if (key, target_id) in existing_links and (id, key, target_id) not in edges_to_delete:
+                        continue
                 _queue_target_name(target_id, target_label)
                 # Auto-vivify: create target as empty doc if it doesn't exist.
                 # Uses atomic INSERT OR IGNORE to avoid TOCTOU race where a
@@ -2749,12 +2763,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         old_tags: dict[str, str],
         doc_coll: str,
     ) -> None:
-        """Handle _inverse changes on a .tag/* document.
-
-        Called *before* storage so old_tags reflect the previous state.
-        Detects whether _inverse was added, changed, or removed, and
-        adjusts edges/backfill accordingly.
-        """
+        """Refresh derived links when a tag's inverse or condition changes."""
         # Extract predicate from tagdoc ID: .tag/KEY → KEY.
         # Explicit boundary: only system-tagdoc writes may mutate edge schema
         # and materialize inverse tagdocs. Non-system writes cannot enter here.
@@ -2765,23 +2774,20 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         old_inverse = old_tags.get("_inverse") if old_tags else None
         new_inverse = new_tags.get("_inverse") if new_tags else None
 
-        if old_inverse == new_inverse:
-            return  # no change
-
-        if old_inverse and not new_inverse:
-            # _inverse removed → clean up all edges and backfill for this predicate
+        # A new condition can change links even when the inverse is unchanged.
+        if old_inverse == new_inverse and (
+            not new_inverse or old_tags.get("_when") == new_tags.get("_when")
+        ):
+            return
+        if new_inverse and old_inverse != new_inverse:
+            # Check for conflicts before clearing links under the old rule.
+            self._ensure_inverse_tagdoc(predicate, new_inverse, doc_coll)
+        if old_inverse:
             self._document_store.delete_edges_for_predicate(doc_coll, predicate)
             self._document_store.delete_version_edges_for_predicate(doc_coll, predicate)
             self._document_store.delete_backfill(doc_coll, predicate)
-        elif new_inverse and old_inverse != new_inverse:
-            # _inverse added or changed → delete old edges, enqueue new backfill
-            if old_inverse:
-                self._document_store.delete_edges_for_predicate(doc_coll, predicate)
-                self._document_store.delete_version_edges_for_predicate(doc_coll, predicate)
-                self._document_store.delete_backfill(doc_coll, predicate)
+        if new_inverse:
             self._check_edge_backfill(predicate, new_inverse, doc_coll)
-            # Materialize the inverse tagdoc synchronously
-            self._ensure_inverse_tagdoc(predicate, new_inverse, doc_coll)
 
     def _ensure_inverse_tagdoc(
         self, predicate: str, inverse: str, doc_coll: str,
