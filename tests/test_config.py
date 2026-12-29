@@ -1,5 +1,6 @@
 """Configuration and provider-absence regression tests."""
 
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -91,13 +92,10 @@ class TestEmbeddingProviderAbsent:
         from keep.api import Keeper
         from keep.config import StoreConfig
 
-        config = StoreConfig(path=tmp_path, embedding=None)
-
-        with patch("keep.api.load_or_create_config", return_value=config), \
-             patch("keep.store.ChromaStore"), \
-             patch("keep.document_store.DocumentStore"), \
-             patch("keep.pending_summaries.PendingSummaryQueue"):
-            kp = Keeper(store_path=tmp_path)
+        # Exercise startup against a real empty store, including the check
+        # for interrupted replacements, without loading a model.
+        config = StoreConfig(path=tmp_path, config_dir=tmp_path, embedding=None)
+        with closing(Keeper(config=config, defer_startup_maintenance=True)) as kp:
             with pytest.raises(RuntimeError, match="No embedding provider configured"):
                 kp._get_embedding_provider()
 
@@ -106,19 +104,14 @@ class TestEmbeddingProviderAbsent:
         from keep.api import Keeper
         from keep.config import StoreConfig
 
-        config = StoreConfig(path=tmp_path, embedding=None)
-
-        with patch("keep.api.load_or_create_config", return_value=config), \
-             patch("keep.store.ChromaStore"), \
-             patch("keep.document_store.DocumentStore"), \
-             patch("keep.pending_summaries.PendingSummaryQueue"):
-            kp = Keeper(store_path=tmp_path)
-            try:
+        # Exercise startup against a real empty store, including the check
+        # for interrupted replacements, without loading a model.
+        config = StoreConfig(path=tmp_path, config_dir=tmp_path, embedding=None)
+        with closing(Keeper(config=config, defer_startup_maintenance=True)) as kp:
+            with pytest.raises(RuntimeError) as exc:
                 kp._get_embedding_provider()
-            except RuntimeError as e:
-                msg = str(e)
-                assert "keep-skill[local]" in msg
-                assert "VOYAGE_API_KEY" in msg
+            assert "keep-skill[local]" in str(exc.value)
+            assert "VOYAGE_API_KEY" in str(exc.value)
 
     def test_store_config_accepts_none_embedding(self) -> None:
         """StoreConfig can be created with embedding=None."""
