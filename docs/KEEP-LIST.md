@@ -59,7 +59,7 @@ keep list --since P30D --until P7D   # Between 30 and 7 days ago
 
 ```bash
 keep --ids list -l 5 | xargs keep get              # Get details for recent items
-keep --ids list --tag project=foo | xargs keep del  # Bulk operations
+keep --ids list --tag project=foo                   # One matching note ID per line
 ```
 
 ## See Also

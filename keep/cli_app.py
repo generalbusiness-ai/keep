@@ -1182,6 +1182,14 @@ def _render_item_line(item: dict, w: int, id_width: int = 0) -> str:
     return f"{padded}{score_str}{date_str} {summary}"
 
 
+def _context_note_id(item: dict) -> str:
+    """Use public part selectors in both frontmatter and ID-only output."""
+    tags = item.get("tags") or {}
+    if tags.get("_base_id") and tags.get("_part_num") is not None:
+        return f"{tags['_base_id']}@P{{{tags['_part_num']}}}"
+    return item.get("id", "")
+
+
 def _render_context(data: dict) -> str:
     """Render ItemContext JSON as YAML frontmatter."""
     item = data.get("item", {})
@@ -1189,7 +1197,7 @@ def _render_context(data: dict) -> str:
     lines = ["---"]
 
     # ID + version
-    id_str = item.get("id", "")
+    id_str = _context_note_id(item)
     offset = data.get("viewing_offset", 0)
     if offset > 0:
         id_str += f"@V{{{offset}}}"
@@ -1289,7 +1297,7 @@ def _render_find(data: dict, port: int = 0) -> str:
     notes = data.get("notes", [])
 
     if _is_ids():
-        return "\n".join(n.get("id", "") for n in notes) if notes else "No results."
+        return "\n".join(n["id"] for n in notes if n.get("id"))
 
     if _is_full() and port:
         # Full context for each result
@@ -1380,7 +1388,7 @@ def default(
     """Keep — reflective memory for AI agents."""
     global _global_json, _global_ids, _global_full, _global_store
     _global_json = json_output
-    _global_ids = ids_only
+    _global_ids = ids_only and not full_output
     _global_full = full_output
     _global_store = store
     # A host can invoke the CLI in several project directories in one process.
@@ -1393,7 +1401,7 @@ def default(
 
 @app.command()
 def get(
-    id: Annotated[list[str], typer.Argument(help="Item ID(s)")],
+    id: Annotated[list[str], typer.Argument(help="Note ID(s)")],
     version: Annotated[Optional[int], typer.Option(
         "--version", "-V", help="Version selector (>=0 from current, <0 from oldest)"
     )] = None,
@@ -1447,8 +1455,12 @@ def get(
             outputs.append(result)
     if len(id) > 1 and _is_json(json_output):
         typer.echo(json.dumps([json.loads(result) for result in outputs], indent=2))
+    elif _is_ids():
+        # No matching references means no records, including no blank lines.
+        if lines := [result for result in outputs if result]:
+            typer.echo("\n".join(lines))
     elif outputs:
-        sep = "\n" if _is_ids() else "\n---\n" if len(outputs) > 1 else ""
+        sep = "\n---\n" if len(outputs) > 1 else ""
         typer.echo(sep.join(outputs))
     if errors and not outputs:
         raise typer.Exit(1)
@@ -1473,7 +1485,7 @@ def _get_one_item(
         data = _get(port, f"/v1/notes/{_q('now')}/context")
         if _is_json(json_output):
             return json.dumps(data, indent=2)
-        return _render_context(data)
+        return "now" if _is_ids() else _render_context(data)
 
     def render_similar() -> str:
         data = _post(port, "/v1/search", {"similar_to": item_id, "limit": limit})
@@ -1494,6 +1506,8 @@ def _get_one_item(
     section = "parts" if parts else "meta" if meta else "history" if history else None
     if section:
         qs = "?" + _SECTION_QS[section].format(limit)
+        if version is not None:
+            qs += f"&version={version}"
     else:
         qs_parts = [f"similar_limit={limit}", f"meta_limit={limit}", f"edges_limit={limit}"]
         if version is not None:
@@ -1514,6 +1528,22 @@ def _get_one_item(
         return render_similar()
     if _is_json(json_output):
         return json.dumps(data, indent=2)
+
+    # A pipe must receive complete, reusable note references. Keep the
+    # public offsets from context rather than the internal version numbers.
+    base = _context_note_id(data.get("item", {})) or item_id
+    offset = data.get("viewing_offset", 0)
+    if _is_ids():
+        if parts:
+            return "\n".join(f"{base}@P{{{p['part_num']}}}" for p in data.get("parts", []))
+        if meta:
+            return "\n".join(dict.fromkeys(
+                m["id"] for group in data.get("meta", {}).values() for m in group if m.get("id")
+            ))
+        if history:
+            offsets = [offset] + [v["offset"] for v in data.get("prev", [])]
+            return "\n".join(f"{base}@V{{{n}}}" for n in offsets)
+        return f"{base}@V{{{offset}}}" if offset else base
 
     # Render section-specific output
     if parts:
@@ -1538,15 +1568,13 @@ def _get_one_item(
     if history:
         prev = data.get("prev", [])
         lines = [f"Versions of {item_id}:"]
-        lines.append(f"  @V{{0}} (current)")
+        lines.append(f"  @V{{{offset}}} (selected)" if offset else "  @V{0} (current)")
         for v in prev:
             lines.append(f"  @V{{{v.get('offset', 0)}}} {v.get('date', '')} {v.get('summary', '')[:60]}")
         if not prev:
             lines.append("  No previous versions.")
         return "\n".join(lines)
 
-    if _is_ids():
-        return data.get("item", {}).get("id", item_id)
     return _render_context(data)
 
 
@@ -1613,8 +1641,8 @@ def find(
     data = _post(port, "/v1/search", body)
     if _is_json(json_output):
         typer.echo(json.dumps(data, indent=2))
-    else:
-        typer.echo(_render_find(data, port))
+    elif output := _render_find(data, port):
+        typer.echo(output)
 
 
 def _remove_source_watch(port: int, source: str, kind: str, *, json_output: bool) -> None:
@@ -2183,8 +2211,8 @@ def list_cmd(
 
     if _is_json(json_output):
         typer.echo(json.dumps(data, indent=2))
-    else:
-        typer.echo(_render_find(data, port))
+    elif output := _render_find(data, port):
+        typer.echo(output)
 
 
 @app.command()

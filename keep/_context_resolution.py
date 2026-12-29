@@ -207,8 +207,9 @@ class ContextResolutionMixin:
 
             # Parse @V{N} version ref from ID (explicit version= takes precedence)
             base_id, id_version = parse_version_ref(id)
-            if id_version is not None and version is None:
-                version = id_version
+            if id_version is not None:
+                if version is None:
+                    version = id_version
                 id = base_id
             id = normalize_id(id)
             resolved = self.resolve_version_offset(id, version)
@@ -688,7 +689,7 @@ class ContextResolutionMixin:
         items = [r.to_item() for r in results]
 
         # Extract base ID of source document
-        source_base_id = id.split("@v")[0] if "@v" in id else id
+        source_base_id = base_note_id(id)
 
         # Filter to distinct base IDs, excluding source document and hidden notes
         seen_base_ids: set[str] = set()

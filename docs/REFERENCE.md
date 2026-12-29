@@ -19,7 +19,7 @@
 | `keep prompt` | Render agent prompt with context | [KEEP-PROMPT.md](KEEP-PROMPT.md) |
 | `keep mcp` | Start MCP stdio server for AI agents | [KEEP-MCP.md](KEEP-MCP.md) |
 | `keep edit` | Edit content in $EDITOR | — |
-| `keep del` | Remove note or revert to previous version | — |
+| `keep del` | Undo one edit, or use `--permanent` to remove all history | [VERSIONING.md](VERSIONING.md) |
 | `keep tag` | Add, update, or remove tags | [TAGGING.md](TAGGING.md) |
 | `keep flow` | Run a state-doc flow synchronously | [KEEP-FLOW.md](KEEP-FLOW.md) |
 | `keep data export` | Export store to JSON (default) or markdown directory (`--format md`) | [KEEP-DATA.md](KEEP-DATA.md) |
@@ -158,7 +158,7 @@ keep daemon                          # Start daemon, process tasks
 keep daemon --list                   # Show queue status + active mirrors
 keep daemon --reindex                # Enqueue all notes for re-embedding
 keep daemon --retry                  # Reset failed items back to pending
-keep daemon --purge                  # Delete all pending work items
+keep daemon --purge                  # Discard waiting tasks in both queues
 keep daemon --stop                   # Stop daemon
 keepd --store ~/.keep                # Direct foreground daemon runner
 

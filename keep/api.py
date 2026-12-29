@@ -103,7 +103,7 @@ from .types import (
     iter_tag_pairs, note_display_name, normalize_edge_value, set_tag_values, tag_values, parse_ref, format_ref,
     SYSTEM_TAG_PREFIX, local_date, utc_now,
     parse_utc_timestamp, validate_tag_key, validate_id, normalize_id, is_part_id, parse_version_ref,
-    is_system_id, file_uri_to_path, excludes_embeddings,
+    is_system_id, file_uri_to_path, excludes_embeddings, parse_part_id,
     MAX_TAG_VALUE_LENGTH,
     repair_surrogate_text,
 )
@@ -4829,6 +4829,14 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
     # Direct Access
     # -------------------------------------------------------------------------
     
+    def _addressed_part(self, id: str) -> Optional[Item]:
+        """Look up a part in canonical storage even before its vector exists."""
+        parent, number = parse_part_id(id)
+        part = self.get_part(parent, number)
+        if part is None:
+            return None
+        return Item(id=f"{parent}@p{number}", summary=part.summary, tags=part.tags)
+
     def _get_direct(self, id: str) -> Optional[Item]:
         """Retrieve a specific item by ID.
 
@@ -4836,6 +4844,8 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         Touches accessed_at on successful retrieval.
         """
         id = normalize_id(id)
+        if is_part_id(id):
+            return self._addressed_part(id)
         doc_coll = self._resolve_doc_collection()
         chroma_coll = self._resolve_chroma_collection()
 
@@ -4897,6 +4907,8 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         as direct accesses.
         """
         id = normalize_id(id)
+        if is_part_id(id):
+            return self._addressed_part(id)
         doc_coll = self._resolve_doc_collection()
         doc_record = self._document_store.get(doc_coll, id)
         if doc_record:

@@ -126,3 +126,25 @@ def test_search_key_only_does_not_return_a_stale_current_vector(keeper, tagged):
 def test_public_find_preserves_combined_selectors(keeper, tagged):
     for query in (None, "salmon"):
         assert [r.id for r in keeper.find(query, tags={"topic": "b"}, tag_keys=["Project"])] == ["first"]
+
+
+def test_ids_for_parts_history_and_empty_lists_are_reusable(cli, keeper):
+    from keep.document_store import PartInfo
+    from keep.types import utc_now
+
+    keeper.put("first body", id="journal")
+    keeper.put("second body", id="journal")
+    keeper._document_store.upsert_parts(
+        keeper._resolve_doc_collection(), "journal",
+        [PartInfo(n, f"part {n}", {}, utc_now()) for n in (1, 2)],
+    )
+    parts = cli("--ids", "get", "journal", "--parts")
+    assert parts.stdout.splitlines() == ["journal@P{1}", "journal@P{2}"]
+    notes = cli("--json", "get", *parts.stdout.splitlines())
+    assert [ctx["item"]["summary"] for ctx in json.loads(notes.stdout)] == ["part 1", "part 2"]
+    history = cli("--ids", "get", "journal", "--history")
+    assert history.stdout.splitlines() == ["journal@V{0}", "journal@V{1}"]
+    assert cli("--ids", "get", "journal", "-V", "1").stdout.strip() == "journal@V{1}"
+    assert cli("--ids", "get", "now").stdout.strip() == "now"
+    assert cli("--ids", "list", "-t", "unmatched-tag").stdout == ""
+    assert cli("--ids", "get", "now", "--parts").stdout == ""

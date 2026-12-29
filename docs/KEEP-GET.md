@@ -1,12 +1,12 @@
 # keep get
 
-Retrieve item(s) by ID.
+Retrieve one or more notes by ID.
 
 ## Usage
 
 ```bash
-keep get ID                           # Current version with similar items
-keep get ID1 ID2 ID3                  # Multiple items (separated by ---)
+keep get ID                           # Current version with similar notes
+keep get ID1 ID2 ID3                  # Multiple notes (separated by ---)
 keep get ID -V 1                      # Previous version
 keep get ID -V -1                     # Oldest archived version
 keep get "ID@V{1}"                    # Same as -V 1 (version identifier syntax)
@@ -18,16 +18,16 @@ keep get "ID@V{-1}"                   # Same as -V -1
 | Option | Description |
 |--------|-------------|
 | `-V`, `--version N` | Version selector (`N>=0` from current, `N<0` from oldest; `-1` oldest) |
-| `-H`, `--history` | Expand version history in frontmatter (default 10, use `-n` to override) |
+| `-H`, `--history` | List previous versions (default 10, use `-n` to override) |
 | `-S`, `--similar` | List similar notes (default 10) |
 | `-M`, `--meta` | List meta notes |
-| `-P`, `--parts` | Expand all parts in frontmatter (from `analyze`) |
+| `-P`, `--parts` | List analysis parts (default 10) |
 | `-t`, `--tag KEY[=VALUE]` | Require a tag or a value on the requested note |
-| `-n`, `--limit N` | Max items for --history, --similar, --meta (default 10) |
+| `-n`, `--limit N` | Maximum results for each section (default 10) |
 
 ## Default output
 
-Single-item commands (`get`, `now`) default to full YAML frontmatter format:
+By default, `get` and `now` display a note with YAML frontmatter.
 
 ```yaml
 ---
@@ -62,26 +62,26 @@ With one ID, JSON output is a single object. With several IDs, the array contain
 Access structural parts produced by `keep analyze`:
 
 ```bash
-keep get "ID@P{1}"                    # Part 1 of a document
+keep get "ID@P{1}"                    # Part 1 of a note
 keep get "ID@P{3}"                    # Part 3
-keep get ID --parts                   # List all parts
+keep get ID --parts                   # List analysis parts
 ```
 
-Parts include prev/next navigation and part-specific similar items.
+A part reference reads the saved part text and tags, including `_base_id`, `_part_num` and `_total_parts`. You can read a part before its embedding is ready.
 
 ## Display modes
 
 ```bash
-keep get ID --history                 # Frontmatter with all versions expanded
+keep get ID --history                 # Current version and previous versions
 keep get ID --history -n 20           # Show 20 versions
-keep get ID --parts                   # Frontmatter with all parts expanded
-keep get ID --similar                 # Show similar items
-keep get ID --similar -n 20           # Show 20 similar items
-keep get ID --meta                    # Show meta items
-keep get ID --meta -n 5              # Show 5 meta items per section
+keep get ID --parts                   # List part numbers and summaries
+keep get ID --similar                 # Show similar notes
+keep get ID --similar -n 20           # Show 20 similar notes
+keep get ID --meta                    # Show meta notes
+keep get ID --meta -n 5              # Show 5 meta notes per section
 ```
 
-The `--history` and `--parts` flags expand the `prev:` and `parts:` sections of the normal frontmatter output. Use `--ids` to get flat IDs for piping: `keep --ids get ID --parts | xargs keep get`.
+Use `--ids` to print one complete reference per line. For example, `keep --ids get ID --parts` prints `ID@P{1}`, `ID@P{2}` and so on. `keep --ids get ID --history` starts with `ID@V{0}` for the current version and lists earlier versions. Empty sections produce no output.
 
 ## Tag filtering
 
