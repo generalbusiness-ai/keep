@@ -3,13 +3,21 @@
 import logging
 import os
 import sys
+import threading
 import time
+from contextlib import nullcontext
 
 import httpx
 
 from ..optional_dependencies import is_missing_optional_dependency
 from .base import EmbedTask, get_registry, require_provider_param
 from .openai_client import create_openai_client
+
+
+# PyTorch's Metal shader cache is shared by every MPS model in the
+# process. Concurrent first use by startup repair and a query can crash
+# inside MetalShaderLibrary. A per-model or per-store lock is insufficient.
+_MPS_LOCK = threading.Lock()
 
 
 class SentenceTransformerEmbedding:
@@ -19,6 +27,10 @@ class SentenceTransformerEmbedding:
 
     Requires: pip install sentence-transformers
     """
+
+    # Leave device selection to sentence-transformers unless a provider
+    # explicitly requires Apple Silicon acceleration.
+    _device: str | None = None
 
     def __init__(self, model: str | None = None, trust_remote_code: bool = False):
         """Initialize.
@@ -33,14 +45,14 @@ class SentenceTransformerEmbedding:
         except ModuleNotFoundError as error:
             if is_missing_optional_dependency(error, "sentence_transformers"):
                 raise RuntimeError(
-                    "SentenceTransformerEmbedding requires 'sentence-transformers' library. "
+                    f"{type(self).__name__} requires 'sentence-transformers' library. "
                     "Install with: pip install sentence-transformers"
                 ) from error
             # The package is present but one of its imports failed.  Preserve
             # that actionable dependency/version error for the provider factory.
             raise
 
-        model = require_provider_param(model, provider="SentenceTransformerEmbedding")
+        model = require_provider_param(model, provider=type(self).__name__)
         self.model_name = model
 
         # Check if model is already cached locally to avoid network calls
@@ -58,10 +70,15 @@ class SentenceTransformerEmbedding:
             logging.getLogger(__name__).info("Downloading embedding model '%s' (first use)...", model)
             print(f"Downloading embedding model '{model}' (first use)...", file=sys.stderr)
 
-        self._model = SentenceTransformer(
-            model, local_files_only=local_only,
-            trust_remote_code=trust_remote_code,
-        )
+        # Loading a model can also run Metal operations. Once the device
+        # is known, CPU and CUDA inference need no Metal synchronization.
+        with _MPS_LOCK if sys.platform == "darwin" else nullcontext():
+            self._model = SentenceTransformer(
+                model, device=self._device, local_files_only=local_only,
+                trust_remote_code=trust_remote_code,
+            )
+        device = getattr(self._model, "device", self._device)
+        self._encode_lock = _MPS_LOCK if getattr(device, "type", device) == "mps" else nullcontext()
     
     @property
     def dimension(self) -> int:
@@ -76,23 +93,22 @@ class SentenceTransformerEmbedding:
         name = "search_query" if task == EmbedTask.QUERY else "search_document"
         return name if name in prompts else None
 
-    def embed(self, text: str, *, task: EmbedTask = EmbedTask.DOCUMENT) -> list[float]:
-        """Generate embedding for a single text."""
+    def _encode(self, texts: str | list[str], task: EmbedTask) -> list:
+        """Coordinate inference below the cache for both single and batch calls."""
         kwargs: dict = {"convert_to_numpy": True}
         prompt_name = self._prompt_name(task)
         if prompt_name is not None:
             kwargs["prompt_name"] = prompt_name
-        embedding = self._model.encode(text, **kwargs)
-        return embedding.tolist()
+        with self._encode_lock:
+            return self._model.encode(texts, **kwargs).tolist()
+
+    def embed(self, text: str, *, task: EmbedTask = EmbedTask.DOCUMENT) -> list[float]:
+        """Generate an embedding for one text."""
+        return self._encode(text, task)
 
     def embed_batch(self, texts: list[str], *, task: EmbedTask = EmbedTask.DOCUMENT) -> list[list[float]]:
         """Generate embeddings for multiple texts."""
-        kwargs: dict = {"convert_to_numpy": True}
-        prompt_name = self._prompt_name(task)
-        if prompt_name is not None:
-            kwargs["prompt_name"] = prompt_name
-        embeddings = self._model.encode(texts, **kwargs)
-        return embeddings.tolist()
+        return self._encode(texts, task)
 
 
 class OpenAIEmbedding:

@@ -339,7 +339,9 @@ Generate vector representations for semantic search.
 
 Dimension is determined by the model and must be consistent across indexing
 and queries. Embeddings are cached through `providers/embedding_cache.py`
-(`embedding_cache.db`).
+(`embedding_cache.db`). On Apple Silicon, `sentence-transformers` and `mlx`
+share a process-wide lock for Metal inference so startup repairs and searches
+can use the same GPU safely. Cache hits and CPU inference bypass this lock.
 
 `openai` also supports `base_url` for local or self-hosted OpenAI-compatible
 servers such as llama.cpp `llama-server`, vLLM, LM Studio, or LocalAI. That is

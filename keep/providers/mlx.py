@@ -12,16 +12,16 @@ import sys
 
 from ..optional_dependencies import is_missing_optional_dependency
 from .base import (
-    EmbedTask,
     get_registry,
     build_summarization_prompt,
     require_provider_param,
     strip_summary_preamble,
     SUMMARIZATION_SYSTEM_PROMPT,
 )
+from .embeddings import SentenceTransformerEmbedding
 
 
-class MLXEmbedding:
+class MLXEmbedding(SentenceTransformerEmbedding):
     """Embedding provider using MPS (Metal) acceleration on Apple Silicon.
 
     Uses sentence-transformer models with GPU acceleration via Metal Performance Shaders.
@@ -29,13 +29,10 @@ class MLXEmbedding:
     Requires: pip install mlx sentence-transformers
     """
 
-    def __init__(self, model: str | None = None):
-        """Initialize.
+    _device = "mps"
 
-        Args:
-        model: Model name from sentence-transformers hub.
-               Default: all-MiniLM-L6-v2 (384 dims, fast, no auth required).
-        """
+    def __init__(self, model: str | None = None):
+        """Require MLX and share the sentence-transformer Metal execution path."""
         try:
             import mlx.core as mx  # noqa: PLC0415
         except ModuleNotFoundError as error:
@@ -46,70 +43,7 @@ class MLXEmbedding:
                 ) from error
             raise
 
-        try:
-            from sentence_transformers import SentenceTransformer  # noqa: PLC0415
-        except ModuleNotFoundError as error:
-            if is_missing_optional_dependency(error, "sentence_transformers"):
-                raise RuntimeError(
-                    "MLXEmbedding requires 'sentence-transformers'. "
-                    "Install with: pip install sentence-transformers"
-                ) from error
-            raise
-
-        model = require_provider_param(model, provider="MLXEmbedding")
-        self.model_name = model
-
-        # Check if model is already cached locally to avoid network calls
-        local_only = False
-        try:
-            from huggingface_hub import try_to_load_from_cache  # noqa: PLC0415
-            repo_id = model if "/" in model else f"sentence-transformers/{model}"
-            cached = try_to_load_from_cache(repo_id, "config.json")
-            local_only = cached is not None
-        except ImportError:
-            pass
-
-        if not local_only:
-            logging.getLogger(__name__).info("Downloading embedding model '%s' (first use)...", model)
-            print(f"Downloading embedding model '{model}' (first use)...", file=sys.stderr)
-
-        # Use MPS (Metal) for GPU acceleration on Apple Silicon
-        self._model = SentenceTransformer(model, device="mps", local_files_only=local_only)
-
-        self._dimension: int | None = None
-    
-    @property
-    def dimension(self) -> int:
-        """Get embedding dimension from the model."""
-        if self._dimension is None:
-            self._dimension = self._model.get_sentence_embedding_dimension()
-        return self._dimension
-    
-    def _prompt_name(self, task: EmbedTask) -> str | None:
-        """Map task to prompt_name for models that support it (e.g. nomic)."""
-        prompts = getattr(self._model, "prompts", None) or {}
-        if not prompts:
-            return None
-        name = "search_query" if task == EmbedTask.QUERY else "search_document"
-        return name if name in prompts else None
-
-    def embed(self, text: str, *, task: EmbedTask = EmbedTask.DOCUMENT) -> list[float]:
-        """Generate embedding for a single text."""
-        kwargs: dict = {"convert_to_numpy": True}
-        prompt_name = self._prompt_name(task)
-        if prompt_name is not None:
-            kwargs["prompt_name"] = prompt_name
-        embedding = self._model.encode(text, **kwargs)
-        return embedding.tolist()
-
-    def embed_batch(self, texts: list[str], *, task: EmbedTask = EmbedTask.DOCUMENT) -> list[list[float]]:
-        """Generate embeddings for multiple texts."""
-        kwargs: dict = {"convert_to_numpy": True}
-        prompt_name = self._prompt_name(task)
-        if prompt_name is not None:
-            kwargs["prompt_name"] = prompt_name
-        embeddings = self._model.encode(texts, **kwargs)
-        return embeddings.tolist()
+        super().__init__(model=model)
 
 
 class MLXSummarization:
