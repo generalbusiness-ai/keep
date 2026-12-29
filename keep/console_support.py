@@ -2214,7 +2214,7 @@ def _maybe_wait_for_daemon_idle(
     return DAEMON_IDLE_USER_INTENT if has_user_intent else DAEMON_IDLE_HOUSEKEEPING
 
 
-def print_pending_list_lightweight(store_path: "Path") -> None:
+def print_pending_list_lightweight(store_path: "Path", *, config_dir: "Path | None" = None) -> None:
     """Print pending work items without creating a Keeper.
 
     Opens SQLite queues directly — no ChromaDB, no embedding models,
@@ -2233,7 +2233,28 @@ def print_pending_list_lightweight(store_path: "Path") -> None:
         wq = None
         flow_items = []
 
-    if not items and not failed and not flow_items:
+    # This is an inspection command. Probing the existing lock never starts
+    # a daemon or needs a model provider just to show its status.
+    from .model_lock import ModelLock
+    from .markdown_mirrors import load_mirror_registry
+
+    running = ModelLock(store_path / ".processor.lock").is_locked()
+    typer.echo("Daemon running." if running else "Daemon stopped.")
+    stats = pq.stats()
+    work = wq.status_counts() if wq else {}
+    for label, counts in (("Pending queue", stats), ("Work queue", work)):
+        typer.echo(
+            f"{label}: {counts.get('pending', 0)} waiting, "
+            f"{counts.get('processing', 0)} processing, {counts.get('failed', 0)} failed"
+        )
+    if stats["delegated"]:
+        typer.echo(f"Delegated: {stats['delegated']}")
+    for entry in load_mirror_registry((config_dir or store_path) / "markdown-mirrors.yaml"):
+        if entry.enabled:
+            state = entry.last_error or ("pending" if entry.pending_since else "active")
+            typer.echo(f"Markdown mirror: {entry.root} ({state})")
+
+    if not items and not failed and not flow_items and not work.get("failed") and not stats["delegated"]:
         typer.echo("Nothing pending.")
     else:
         if items:

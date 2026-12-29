@@ -351,7 +351,11 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         if callable(pending_restore):
             cutover = pending_restore(self._resolve_doc_collection())
             if cutover:
-                self._finish_replacement(cutover)
+                with self._restore_guard():
+                    # Another opener may have finished recovery while we waited.
+                    cutover = pending_restore(self._resolve_doc_collection())
+                    if cutover:
+                        self._finish_replacement(cutover)
 
         # If cosine migration fired (L2→cosine), auto-enqueue reindex
         if getattr(self._store, "migrated_to_cosine", False):
@@ -1938,7 +1942,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
 
         Args:
             data: Dict in keep-export format
-            mode: "merge" (skip existing IDs) or "replace" (clear first)
+            mode: "merge" (skip existing IDs) or "replace" (atomic replacement)
 
         Returns:
             Dict with stats: {imported, skipped, versions, parts, queued}
@@ -2074,9 +2078,17 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             else:
                 to_import.append(doc)
 
+        if mode == "replace":
+            with self._restore_guard():
+                return self._commit_import(doc_coll, to_import, skipped, replace=True)
+        return self._commit_import(doc_coll, to_import, skipped, replace=False)
+
+    def _commit_import(
+        self, doc_coll: str, to_import: list[dict], skipped: int, *, replace: bool,
+    ) -> dict:
         # An older external store without atomic replacement must reject
         # this call before any destructive operation takes place.
-        if mode == "replace":
+        if replace:
             stats = self._document_store.import_batch(doc_coll, to_import, replace=True)
         else:
             stats = self._document_store.import_batch(doc_coll, to_import)
@@ -2085,7 +2097,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         self._invalidate_ignore_cache()
         self._context_cache.clear()
 
-        if mode == "replace":
+        if replace:
             self._needs_sysdoc_migration = system_doc_migration_needed(self)
             pending = getattr(self._document_store, "pending_restore", None)
             cutover = pending(doc_coll) if callable(pending) else None

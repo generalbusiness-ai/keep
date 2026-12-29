@@ -14,6 +14,9 @@ from keep.api import Keeper
 from tests.conftest import MockEmbeddingProvider, _write_test_store_config
 
 
+pytestmark = pytest.mark.usefixtures("local_project")
+
+
 def read_ids(root):
     """Observe committed notes independently of the API and the vector cache."""
     file = root / "documents.db"

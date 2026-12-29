@@ -17,6 +17,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 from keep.types import SYSTEM_TAG_PREFIX, tag_values, utc_now
 
+# Register once even when individual test files from different directories
+# are interleaved on the command line. These fixtures are all opt-in.
+pytest_plugins = ("tests.integrity.fixtures",)
+
 if TYPE_CHECKING:
     from keep.document_store import DocumentRecord
 

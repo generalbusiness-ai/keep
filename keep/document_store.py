@@ -4127,6 +4127,21 @@ class DocumentStore:
         return {"collection": collection, **dict(row)}
 
     @contextmanager
+    def index_write_guard(self):
+        """Serialize the last revision check and vector write with note writes.
+
+        This short transaction runs after the model call. BEGIN IMMEDIATE
+        covers other local Keepers as well as threads using this instance.
+        """
+        with self._lock:
+            self._execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            finally:
+                # Only reads belong here. Never commit unrelated changes.
+                self._conn.rollback()
+
+    @contextmanager
     def export_snapshot(self, collection: str, *, include_system: bool):
         """Pin one WAL read view, independent of the caller's normal connection.
 

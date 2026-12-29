@@ -248,13 +248,13 @@ class WorkQueue:
             try:
                 rows = self._conn.execute(
                     """
-                    SELECT work_id
+                    SELECT work_id, kind, input_json, attempt, priority, supersede_key, created_at
                     FROM continue_work
                     WHERE status = 'requested'
                       AND dead_lettered_at IS NULL
                       AND (retry_after IS NULL OR retry_after <= ?)
                       AND (claimed_by IS NULL OR lease_until IS NULL OR lease_until <= ?)
-                    ORDER BY priority ASC, created_at ASC
+                    ORDER BY priority ASC, created_at ASC, rowid ASC
                     LIMIT ?
                     """,
                     (now, now, max(int(limit), 1)),
@@ -273,18 +273,10 @@ class WorkQueue:
                     [(worker, now, lease_until, now, wid) for wid in work_ids],
                 )
 
-                placeholders = ", ".join("?" for _ in work_ids)
-                claimed = self._conn.execute(
-                    f"""
-                    SELECT work_id, kind, input_json, attempt, priority, supersede_key, created_at
-                    FROM continue_work
-                    WHERE work_id IN ({placeholders})
-                    ORDER BY created_at ASC
-                    """,
-                    tuple(work_ids),
-                ).fetchall()
+                # The original selection already has the right order. A second
+                # query by ID can reorder priorities and hit SQLite's bind limit.
                 self._conn.commit()
-                return [self._to_item(r) for r in claimed]
+                return [self._to_item(r) for r in rows]
             except Exception:
                 self._conn.rollback()
                 raise
@@ -322,7 +314,7 @@ class WorkQueue:
                 UPDATE continue_work
                 SET status = 'completed', result_json = ?, updated_at = ?,
                     claimed_by = NULL, claimed_at = NULL, lease_until = NULL, retry_after = NULL
-                WHERE work_id = ?
+                WHERE work_id = ? AND status = 'requested'
                 """,
                 (result_json, self._now(), work_id),
             )
@@ -532,12 +524,40 @@ class WorkQueue:
             self._conn.commit()
             return cursor.rowcount
 
-    def purge(self) -> int:
-        """Delete all requested (unclaimed) work items. Returns count deleted."""
+    def retry_failed(self) -> int:
+        """Retry dead letters unless a newer job already replaced their target."""
         with self._lock:
-            cur = self._conn.execute(
-                "DELETE FROM continue_work WHERE status = 'requested'"
-            )
+            cur = self._conn.execute("""
+                UPDATE continue_work AS old
+                SET status = 'requested', dead_lettered_at = NULL, last_error = NULL,
+                    retry_after = NULL, attempt = 1, updated_at = ?
+                WHERE status = 'dead_letter' AND NOT EXISTS (
+                    SELECT 1 FROM continue_work AS newer
+                    WHERE newer.supersede_key = old.supersede_key AND newer.rowid > old.rowid
+                )
+            """, (self._now(),))
+            return cur.rowcount
+
+    def status_counts(self) -> dict[str, int]:
+        """Report active leases separately from jobs waiting for a worker."""
+        with self._lock:
+            rows = self._conn.execute("""
+                SELECT CASE
+                    WHEN status = 'dead_letter' THEN 'failed'
+                    WHEN claimed_by IS NOT NULL AND lease_until > ? THEN 'processing'
+                    ELSE 'pending' END AS state, COUNT(*) AS total
+                FROM continue_work WHERE status IN ('requested', 'dead_letter')
+                GROUP BY state
+            """, (self._now(),)).fetchall()
+            return {row["state"]: row["total"] for row in rows}
+
+    def purge(self) -> int:
+        """Discard waiting work, including expired leases, never active jobs."""
+        with self._lock:
+            cur = self._conn.execute("""
+                DELETE FROM continue_work WHERE status = 'requested'
+                  AND (claimed_by IS NULL OR lease_until IS NULL OR lease_until <= ?)
+            """, (self._now(),))
             self._conn.commit()
             return cur.rowcount
 

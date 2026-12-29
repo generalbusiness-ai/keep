@@ -11,7 +11,7 @@ from keep.api import Keeper
 from tests.conftest import MockEmbeddingProvider, _write_test_store_config
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def local_project(tmp_path, monkeypatch):
     """Exercise project discovery inside the per-test sandbox."""
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -25,7 +25,7 @@ def local_project(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def settings(tmp_path, monkeypatch):
+def settings(tmp_path, monkeypatch, local_project):
     path = tmp_path / "settings"
     path.mkdir()
     _write_test_store_config(path)
@@ -38,7 +38,11 @@ def keeper(settings, monkeypatch):
     """Real SQLite and Chroma, deterministic embeddings, manual queue processing."""
     monkeypatch.setenv("KEEP_STORE_PATH", str(settings))
     with closing(Keeper(store_path=settings)) as kp:
-        kp._embedding_provider = MockEmbeddingProvider()
+        # Workers release providers between batches. Return the same local
+        # test double on subsequent loads as well as on the first call.
+        provider = MockEmbeddingProvider()
+        kp._embedding_provider = provider
+        monkeypatch.setattr(kp, "_get_embedding_provider", lambda: provider)
         kp.ensure_sysdocs()
         kp._pending_queue.clear()
         yield kp

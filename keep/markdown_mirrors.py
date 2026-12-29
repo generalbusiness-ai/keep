@@ -178,6 +178,13 @@ def _load_markdown_mirrors_legacy_store(keeper: Keeper) -> list[MarkdownMirrorEn
 def load_markdown_mirrors(keeper: Keeper) -> list[MarkdownMirrorEntry]:
     registry_path = _mirror_registry_path(keeper)
     if registry_path.exists():
+        return load_mirror_registry(registry_path)
+    return _load_markdown_mirrors_legacy_store(keeper)
+
+
+def load_mirror_registry(registry_path: Path) -> list[MarkdownMirrorEntry]:
+    """Read the local mirror registry without constructing a Keeper."""
+    if registry_path.exists():
         try:
             items = yaml.safe_load(registry_path.read_text(encoding="utf-8"))
         except (OSError, yaml.YAMLError):
@@ -190,7 +197,7 @@ def load_markdown_mirrors(keeper: Keeper) -> list[MarkdownMirrorEntry]:
             for item in items
             if isinstance(item, dict)
         ]
-    return _load_markdown_mirrors_legacy_store(keeper)
+    return []
 
 
 def save_markdown_mirrors(keeper: Keeper, entries: list[MarkdownMirrorEntry]) -> None:

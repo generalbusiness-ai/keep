@@ -11,7 +11,7 @@ keep daemon                   # Start the daemon and process work
 keep daemon --list            # Show queue status + active mirrors
 keep daemon --reindex         # Enqueue all notes for re-embedding, then show progress
 keep daemon --retry           # Reset failed items back to pending, then show progress
-keep daemon --purge           # Delete all pending work items
+keep daemon --purge           # Discard waiting tasks in both queues
 keep daemon --stop            # Stop the daemon
 
 keepd --store ~/.keep         # Direct foreground daemon runner
@@ -73,7 +73,7 @@ pick it up.
 
 ### `--retry`
 
-Reset failed items back to pending so they'll be retried:
+Retry failed indexing and background tasks. If a newer job has already replaced a failed task, Keep skips the obsolete job.
 
 ```bash
 keep daemon --retry
@@ -83,13 +83,13 @@ Useful after fixing a transient issue (e.g., a provider was down, Ollama wasn't 
 
 ### `--purge`
 
-Delete all pending work items from the queue:
+Permanently discard work that has not started or whose worker lease has expired. This includes queued reindex jobs.
 
 ```bash
 keep daemon --purge
 ```
 
-Use with care — this discards queued work permanently. Items that were already processed are unaffected.
+The command reports a separate count for each queue. Active, delegated, failed, and completed tasks are preserved. Run `keep daemon --reindex` to rebuild search if you discarded indexing work.
 
 ### `--stop`
 

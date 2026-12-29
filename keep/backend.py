@@ -86,6 +86,9 @@ class NullPendingQueue:
     def retry_failed(self) -> int:
         return 0
 
+    def purge(self) -> int:
+        return 0
+
     def clear(self) -> int:
         return 0
 

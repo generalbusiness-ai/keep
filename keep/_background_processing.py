@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
@@ -38,6 +39,12 @@ if TYPE_CHECKING:
     from .state_doc import StateDoc
 
 logger = logging.getLogger(__name__)
+
+def _claim_options(item) -> dict[str, str]:
+    """Keep older backends without claim tokens compatible."""
+    token = getattr(item, "claim_token", None)
+    return {"claim_token": token} if token else {}
+
 
 def _is_action_output(value: Any) -> bool:
     """Return whether a completed remote payload already looks like action output."""
@@ -401,8 +408,10 @@ class BackgroundProcessingMixin:
         used_embedding_provider = False
 
         try:
-            for item in items:
+            for index, item in enumerate(items):
                 if shutdown_check and shutdown_check():
+                    for waiting in items[index:]:
+                        self._release_pending_claim(waiting)
                     logger.info("Shutdown requested, stopping pending batch")
                     break
 
@@ -413,6 +422,7 @@ class BackgroundProcessingMixin:
                     self._pending_queue.abandon(
                         item.id, item.collection, item.task_type,
                         error=f"Exhausted {item.attempts} attempts",
+                        **_claim_options(item),
                     )
                     self._emit_processing_breakdown(
                         item=item,
@@ -461,7 +471,8 @@ class BackgroundProcessingMixin:
                             item.task_type, item.id,
                         )
                         self._pending_queue.complete(
-                            item.id, item.collection, item.task_type
+                            item.id, item.collection, item.task_type,
+                            **_claim_options(item),
                         )
                         result["processed"] += 1
                         continue
@@ -469,7 +480,8 @@ class BackgroundProcessingMixin:
                         self._process_pending_backfill_edges(item)
                     elif item.task_type == "embed":
                         used_embedding_provider = True
-                        self._process_pending_embed(item)
+                        if self._process_pending_embed(item) is False:
+                            continue
                     elif item.task_type == "planner-rebuild":
                         if self._planner_stats:
                             self._planner_stats.rebuild(
@@ -477,7 +489,8 @@ class BackgroundProcessingMixin:
                             )
                     elif item.task_type == "reindex":
                         used_embedding_provider = True
-                        self._process_pending_reindex(item)
+                        if not self._process_pending_reindex(item):
+                            continue
                     else:
                         logger.warning(
                             "Unknown task type %r for %s, completing",
@@ -486,7 +499,8 @@ class BackgroundProcessingMixin:
 
                     # Remove from queue
                     self._pending_queue.complete(
-                        item.id, item.collection, item.task_type
+                        item.id, item.collection, item.task_type,
+                        **_claim_options(item),
                     )
                     result["processed"] += 1
                     logger.info("%s %s done", verb, item.id)
@@ -505,6 +519,7 @@ class BackgroundProcessingMixin:
                         self._pending_queue.abandon(
                             item.id, item.collection, item.task_type,
                             error=f"Permanent: {error_msg}",
+                            **_claim_options(item),
                         )
                         self._emit_processing_breakdown(
                             item=item,
@@ -523,6 +538,7 @@ class BackgroundProcessingMixin:
                     self._pending_queue.fail(
                         item.id, item.collection, item.task_type,
                         error=error_msg,
+                        **_claim_options(item),
                     )
                     result["failed"] += 1
                     result["errors"].append(f"{item.id}: {error_msg}")
@@ -595,6 +611,7 @@ class BackgroundProcessingMixin:
 
         self._pending_queue.mark_delegated(
             item.id, item.collection, item.task_type, remote_task_id,
+            **_claim_options(item),
         )
         logger.info(
             "Delegated %s %s -> remote task %s",
@@ -630,6 +647,9 @@ class BackgroundProcessingMixin:
                                                   "Poll unreachable and delegation stale")
                 continue
 
+            if not self._owns_pending_claim(item):
+                # Another enqueue replaced this request while polling.
+                continue
             if resp["status"] == "completed":
                 doc = self._document_store.get(item.collection, item.id)
                 existing_tags = doc.tags if doc else None
@@ -648,6 +668,7 @@ class BackgroundProcessingMixin:
                         item.collection,
                         item.task_type,
                         error="Remote completed without usable action output",
+                        **_claim_options(item),
                     )
                     result["failed"] = result.get("failed", 0) + 1
                     logger.warning(
@@ -658,7 +679,7 @@ class BackgroundProcessingMixin:
 
                 if output.get("mutations"):
                     _apply_mutations(self, item.collection, output)
-                self._pending_queue.complete(item.id, item.collection, item.task_type)
+                self._pending_queue.complete(item.id, item.collection, item.task_type, **_claim_options(item))
                 try:
                     self._task_client.acknowledge(remote_task_id)
                 except Exception:
@@ -671,6 +692,7 @@ class BackgroundProcessingMixin:
                 self._pending_queue.fail(
                     item.id, item.collection, item.task_type,
                     error=f"Remote: {error}",
+                    **_claim_options(item),
                 )
                 result["failed"] = result.get("failed", 0) + 1
                 logger.warning(
@@ -706,6 +728,7 @@ class BackgroundProcessingMixin:
         self._pending_queue.fail(
             item.id, item.collection, item.task_type,
             error=f"Delegation reverted: {reason}",
+            **_claim_options(item),
         )
         result["failed"] = result.get("failed", 0) + 1
         logger.warning(
@@ -903,7 +926,24 @@ class BackgroundProcessingMixin:
         )
         return {"status": outcome.status, "details": dict(outcome.details)}
 
-    def _process_pending_embed(self, item) -> None:
+    def _owns_pending_claim(self, item) -> bool:
+        return not _claim_options(item) or self._pending_queue.owns_claim(item)
+
+    def _index_write_guard(self):
+        guard = getattr(self._document_store, "index_write_guard", None)
+        return guard() if callable(guard) else nullcontext()
+
+    def _release_pending_claim(self, item) -> None:
+        """Only release our own claim. Never replace a newer queued job."""
+        if _claim_options(item):
+            self._pending_queue.release_claim(item)
+        else:
+            self._pending_queue.fail(
+                item.id, item.collection, item.task_type,
+                error="Retry with current note",
+            )
+
+    def _process_pending_embed(self, item) -> bool | None:
         """Process a deferred embedding task (cloud mode).
 
         Computes the embedding for the content and writes it to the
@@ -950,14 +990,117 @@ class BackgroundProcessingMixin:
         if embedding is None:
             embedding = self._get_embedding_provider().embed(item.content)
 
-        # Write to vector store
-        self._store.upsert(
-            collection=chroma_coll,
-            id=item.id,
-            embedding=embedding,
-            summary=doc.summary,
-            tags=casefold_tags_for_index(doc.tags),
+        with self._index_write_guard():
+            if not self._owns_pending_claim(item):
+                return False
+            if self._document_store.get(doc_coll, item.id) != doc:
+                self._release_pending_claim(item)
+                return False
+            self._store.upsert(
+                collection=chroma_coll,
+                id=item.id,
+                embedding=embedding,
+                summary=doc.summary,
+                tags=casefold_tags_for_index(doc.tags),
+            )
+        return True
+
+    def _reindex_entry(self, item) -> dict[str, Any] | None:
+        """Read the actual source for this vector, never the queued summary."""
+        meta = item.metadata or {}
+        base_id = meta.get("base_id")
+        version, part_num = meta.get("version"), meta.get("part_num")
+        if is_system_id(item.id):
+            return None
+        entry = {
+            "item": item,
+            "id": item.id,
+            "source_collection": item.collection,
+            "collection": self._resolve_chroma_collection(),
+        }
+        if part_num is not None and base_id is not None:
+            record = self._document_store.get_part(item.collection, base_id, part_num)
+            entry.update(kind="part", base_id=base_id, part_num=part_num, id=f"{base_id}@p{part_num}")
+        elif version is not None and base_id is not None:
+            record = self._document_store.get_version_by_number(item.collection, base_id, version)
+            entry.update(kind="version", base_id=base_id, version=version, id=f"{base_id}@v{version}")
+        else:
+            record = self._document_store.get(item.collection, item.id)
+            entry.update(kind="doc")
+        if record is None or not record.summary.strip():
+            return None
+        tags = dict(record.tags)
+        tags.setdefault("_created", record.created_at)
+        if entry["kind"] == "doc":
+            tags.setdefault("_updated", record.updated_at)
+            tags["_updated_date"] = tags["_updated"][:10]
+        else:
+            tags["_base_id"] = base_id
+            if entry["kind"] == "part":
+                tags["_part_num"] = str(part_num)
+            else:
+                tags["_version"] = str(version)
+        entry.update(
+            summary=record.summary, tags=casefold_tags_for_index(tags),
+            content_hash=getattr(record, "content_hash", None),
         )
+        return entry
+
+    def _prepare_reindex(self, item) -> dict[str, Any] | None:
+        entry = self._reindex_entry(item)
+        if entry is None:
+            # A note can be created between the first read and deletion.
+            with self._index_write_guard():
+                entry = self._reindex_entry(item)
+                if entry is None and self._owns_pending_claim(item):
+                    collection = self._resolve_chroma_collection()
+                    if is_system_id(item.id):
+                        self._store.delete(collection, item.id, delete_versions=True)
+                    else:
+                        self._store.delete_entries(collection, [item.id])
+        return entry
+
+    def _reindex_still_current(self, entry: dict[str, Any]) -> bool:
+        """Called inside the write guard, after embedding, before publication."""
+        item = entry["item"]
+        if not self._owns_pending_claim(item):
+            return False
+        current = self._reindex_entry(item)
+        if current is not None and all(entry[key] == value for key, value in current.items()):
+            return True
+        # A concurrent edit may have written a newer vector synchronously.
+        # Retry from the canonical source without overwriting that vector.
+        self._release_pending_claim(item)
+        return False
+
+    def _write_reindex_entry(self, entry: dict[str, Any]) -> None:
+        kind = entry["kind"]
+        if kind == "doc":
+            self._store.upsert(
+                collection=entry["collection"],
+                id=entry["id"],
+                embedding=entry["embedding"],
+                summary=entry["summary"],
+                tags=entry["tags"],
+            )
+        elif kind == "version":
+            self._store.upsert_version(
+                collection=entry["collection"],
+                id=entry["base_id"],
+                version=entry["version"],
+                embedding=entry["embedding"],
+                summary=entry["summary"],
+                tags=entry["tags"],
+            )
+        else:
+            self._store.upsert_part(
+                collection=entry["collection"],
+                id=entry["base_id"],
+                part_num=entry["part_num"],
+                embedding=entry["embedding"],
+                summary=entry["summary"],
+                tags=entry["tags"],
+            )
 
     def _process_pending_reindex_items(
         self,
@@ -971,7 +1114,7 @@ class BackgroundProcessingMixin:
         used_embedding_provider = False
 
         def _complete_item(item) -> None:
-            self._pending_queue.complete(item.id, item.collection, item.task_type)
+            self._pending_queue.complete(item.id, item.collection, item.task_type, **_claim_options(item))
             result["processed"] += 1
             logger.info("Re-embedding %s done", item.id)
 
@@ -979,6 +1122,7 @@ class BackgroundProcessingMixin:
             self._pending_queue.fail(
                 item.id, item.collection, item.task_type,
                 error=error_msg,
+                **_claim_options(item),
             )
             result["failed"] += 1
             result["errors"].append(f"{item.id}: {error_msg}")
@@ -989,6 +1133,7 @@ class BackgroundProcessingMixin:
             self._pending_queue.abandon(
                 item.id, item.collection, item.task_type,
                 error=error_msg,
+                **_claim_options(item),
             )
             self._emit_processing_breakdown(
                 item=item,
@@ -1001,38 +1146,11 @@ class BackgroundProcessingMixin:
                 item.task_type, item.attempts, item.id,
             )
 
-        def _write_single(entry: dict[str, Any]) -> None:
-            kind = entry["kind"]
-            if kind == "doc":
-                self._store.upsert(
-                    collection=entry["collection"],
-                    id=entry["id"],
-                    embedding=entry["embedding"],
-                    summary=entry["summary"],
-                    tags=entry["tags"],
-                )
-            elif kind == "version":
-                self._store.upsert_version(
-                    collection=entry["collection"],
-                    id=entry["base_id"],
-                    version=entry["version"],
-                    embedding=entry["embedding"],
-                    summary=entry["summary"],
-                    tags=entry["tags"],
-                )
-            else:
-                self._store.upsert_part(
-                    collection=entry["collection"],
-                    id=entry["base_id"],
-                    part_num=entry["part_num"],
-                    embedding=entry["embedding"],
-                    summary=entry["summary"],
-                    tags=entry["tags"],
-                )
-
         try:
-            for item in items:
+            for index, item in enumerate(items):
                 if shutdown_check and shutdown_check():
+                    for waiting in items[index:]:
+                        self._release_pending_claim(waiting)
                     logger.info("Shutdown requested, stopping pending reindex batch")
                     break
 
@@ -1042,81 +1160,11 @@ class BackgroundProcessingMixin:
 
                 logger.info("Re-embedding %s (attempt %d)", item.id, item.attempts)
                 try:
-                    meta = item.metadata or {}
-                    version = meta.get("version")
-                    part_num = meta.get("part_num")
-                    base_id = meta.get("base_id")
-
-                    if is_system_id(item.id):
-                        self._store.delete(chroma_coll, item.id, delete_versions=True)
+                    entry = self._prepare_reindex(item)
+                    if entry is None:
                         _complete_item(item)
-                        continue
-
-                    if part_num is not None and base_id is not None:
-                        part = self._document_store.get_part(item.collection, base_id, part_num)
-                        if part is None or not part.summary.strip():
-                            self._store.delete_entries(chroma_coll, [f"{base_id}@p{part_num}"])
-                            _complete_item(item)
-                            continue
-                        tags = dict(part.tags)
-                        tags.setdefault("_created", part.created_at)
-                        tags["_part_num"] = str(part_num)
-                        tags["_base_id"] = base_id
-                        prepared.append({
-                            "item": item,
-                            "kind": "part",
-                            "collection": chroma_coll,
-                            "id": f"{base_id}@p{part_num}",
-                            "base_id": base_id,
-                            "part_num": part_num,
-                            "summary": part.summary,
-                            "tags": casefold_tags_for_index(tags),
-                        })
-                        continue
-
-                    if version is not None and base_id is not None:
-                        archived = self._document_store.get_version_by_number(
-                            item.collection, base_id, version,
-                        )
-                        if archived is None or not archived.summary.strip():
-                            self._store.delete_entries(chroma_coll, [f"{base_id}@v{version}"])
-                            _complete_item(item)
-                            continue
-                        tags = dict(archived.tags)
-                        tags.setdefault("_created", archived.created_at)
-                        tags["_version"] = str(version)
-                        tags["_base_id"] = base_id
-                        prepared.append({
-                            "item": item,
-                            "kind": "version",
-                            "collection": chroma_coll,
-                            "id": f"{base_id}@v{version}",
-                            "base_id": base_id,
-                            "version": version,
-                            "summary": archived.summary,
-                            "tags": casefold_tags_for_index(tags),
-                        })
-                        continue
-
-                    doc = self._document_store.get(item.collection, item.id)
-                    if doc is None or not doc.summary.strip():
-                        self._store.delete_entries(chroma_coll, [item.id])
-                        _complete_item(item)
-                        continue
-                    tags = dict(doc.tags)
-                    tags.setdefault("_created", doc.created_at)
-                    tags.setdefault("_updated", doc.updated_at)
-                    tags["_updated_date"] = tags.get("_updated", doc.updated_at)[:10]
-                    prepared.append({
-                        "item": item,
-                        "kind": "doc",
-                        "collection": chroma_coll,
-                        "source_collection": item.collection,
-                        "id": item.id,
-                        "summary": doc.summary,
-                        "tags": casefold_tags_for_index(tags),
-                        "content_hash": doc.content_hash,
-                    })
+                    else:
+                        prepared.append(entry)
                 except Exception as e:
                     _fail_item(item, f"{type(e).__name__}: {e}")
 
@@ -1164,6 +1212,8 @@ class BackgroundProcessingMixin:
                             pending_texts,
                             task=EmbedTask.DOCUMENT,
                         )
+                        if len(batch_embeddings) != len(pending_texts):
+                            raise ValueError("Incomplete embedding batch")
                         for summary, embedding in zip(pending_texts, batch_embeddings):
                             embeddings_by_summary[summary] = embedding
                 except Exception as e:
@@ -1182,142 +1232,69 @@ class BackgroundProcessingMixin:
                             for failed_entry in text_to_entries.get(summary, []):
                                 _fail_item(failed_entry["item"], error_msg)
 
-            successful_entries: list[dict[str, Any]] = []
+            successful = []
             for entry in prepared:
                 embedding = embeddings_by_summary.get(entry["summary"])
-                if embedding is None:
-                    continue
-                entry["embedding"] = embedding
-                successful_entries.append(entry)
+                if embedding is not None:
+                    entry["embedding"] = embedding
+                    successful.append(entry)
+            if not successful:
+                return result
 
-            grouped: dict[str, list[dict[str, Any]]] = {}
-            for entry in successful_entries:
-                grouped.setdefault(entry["collection"], []).append(entry)
-
-            for collection, entries in grouped.items():
-                ids = [entry["id"] for entry in entries]
-                embeddings = [entry["embedding"] for entry in entries]
-                summaries = [entry["summary"] for entry in entries]
-                tags = [entry["tags"] for entry in entries]
-                try:
-                    self._store.upsert_batch(
-                        collection=collection,
-                        ids=ids,
-                        embeddings=embeddings,
-                        summaries=summaries,
-                        tags=tags,
-                    )
-                    for entry in entries:
+            # No provider calls inside the guard. The selection and Chroma
+            # write must see the same revision, including on the fallback path.
+            try:
+                with self._index_write_guard():
+                    entries = [e for e in successful if self._reindex_still_current(e)]
+                    if entries:
+                        self._store.upsert_batch(
+                            collection=chroma_coll,
+                            ids=[e["id"] for e in entries],
+                            embeddings=[e["embedding"] for e in entries],
+                            summaries=[e["summary"] for e in entries],
+                            tags=[e["tags"] for e in entries],
+                        )
+            except Exception as exc:
+                logger.warning("Batch reindex write failed, retrying single writes: %s", exc)
+                for entry in successful:
+                    try:
+                        with self._index_write_guard():
+                            if not self._reindex_still_current(entry):
+                                continue
+                            self._write_reindex_entry(entry)
                         _complete_item(entry["item"])
-                except Exception as e:
-                    logger.warning(
-                        "Batch reindex write failed for %s (%d items), falling back to single writes: %s",
-                        collection, len(entries), e,
-                    )
-                    for entry in entries:
-                        try:
-                            _write_single(entry)
-                            _complete_item(entry["item"])
-                        except Exception as inner:
-                            _fail_item(entry["item"], f"{type(inner).__name__}: {inner}")
+                    except Exception as inner:
+                        _fail_item(entry["item"], f"{type(inner).__name__}: {inner}")
+            else:
+                for entry in entries:
+                    _complete_item(entry["item"])
         finally:
             if used_embedding_provider:
                 self._release_embedding_provider()
 
         return result
 
-    def _process_pending_reindex(self, item) -> None:
-        """Process a reindex task: embed summary and write to vector store.
-
-        Handles main docs, versioned entries, and parts.
-        The item.content contains the summary text to embed.
-        """
-        chroma_coll = self._resolve_chroma_collection()
-        if is_system_id(item.id):
-            self._store.delete(chroma_coll, item.id, delete_versions=True)
-            return
-        if not item.content or not item.content.strip():
-            logger.info("Skipping reindex for %s: no summary to embed", item.id)
-            return
-
-        meta = item.metadata or {}
-        version = meta.get("version")
-        part_num = meta.get("part_num")
-        base_id = meta.get("base_id")
-        summary = item.content
-
-        if part_num is not None and base_id is not None:
-            part = self._document_store.get_part(item.collection, base_id, part_num)
-            if part is None or not part.summary.strip():
-                self._store.delete_entries(chroma_coll, [f"{base_id}@p{part_num}"])
-                return
-            summary = part.summary
+    def _process_pending_reindex(self, item) -> bool:
+        """Mixed task batches use the same revision checks as bulk reindex."""
+        entry = self._prepare_reindex(item)
+        if entry is None:
+            return True
+        embedding = None
+        if entry["kind"] != "part":
+            embedding = self._try_dedup_embedding(
+                item.collection, entry["collection"], entry["content_hash"],
+                entry["id"], entry["summary"],
+            )
+        if embedding is None:
             embedding = self._get_embedding_provider().embed(
-                summary,
-                task=EmbedTask.DOCUMENT,
+                entry["summary"], task=EmbedTask.DOCUMENT,
             )
-            self._store.upsert_part(
-                collection=chroma_coll,
-                id=base_id,
-                part_num=part_num,
-                embedding=embedding,
-                summary=summary,
-                tags=casefold_tags_for_index(part.tags),
-            )
-        elif version is not None and base_id is not None:
-            archived = self._document_store.get_version_by_number(
-                item.collection, base_id, version,
-            )
-            if archived is None or not archived.summary.strip():
-                self._store.delete_entries(chroma_coll, [f"{base_id}@v{version}"])
-                return
-            summary = archived.summary
-            embedding = self._try_dedup_embedding(
-                item.collection,
-                chroma_coll,
-                archived.content_hash,
-                f"{base_id}@v{version}",
-                summary,
-            )
-            if embedding is None:
-                embedding = self._get_embedding_provider().embed(
-                    summary,
-                    task=EmbedTask.DOCUMENT,
-                )
-            self._store.upsert_version(
-                collection=chroma_coll,
-                id=base_id,
-                version=version,
-                embedding=embedding,
-                summary=summary,
-                tags=casefold_tags_for_index(archived.tags),
-            )
-        else:
-            # Main doc entry -- use fresh tags from doc store
-            doc = self._document_store.get(item.collection, item.id)
-            if doc is None or not doc.summary.strip():
-                self._store.delete_entries(chroma_coll, [item.id])
-                return
-            summary = doc.summary
-            embedding = self._try_dedup_embedding(
-                item.collection,
-                chroma_coll,
-                doc.content_hash,
-                item.id,
-                summary,
-            )
-            if embedding is None:
-                embedding = self._get_embedding_provider().embed(
-                    summary,
-                    task=EmbedTask.DOCUMENT,
-                )
-            self._store.upsert(
-                collection=chroma_coll,
-                id=item.id,
-                embedding=embedding,
-                summary=summary,
-                tags=casefold_tags_for_index(doc.tags),
-            )
+        entry["embedding"] = embedding
+        with self._index_write_guard():
+            if not self._reindex_still_current(entry):
+                return False
+            self._write_reindex_entry(entry)
+        return True
 
     def _flush_edge_backfill(self, doc_coll: str) -> None:
         """Synchronously backfill edges for tag docs with _inverse.
@@ -1472,6 +1449,16 @@ class BackgroundProcessingMixin:
         from .processors import ocr_pdf
         return ocr_pdf(path, ocr_pages, extractor)
 
+    def purge_pending(self) -> tuple[int, int]:
+        """Purge only waiting tasks in each queue, respecting active claims."""
+        work = self._get_work_queue()
+        return (work.purge() if work else 0, self._pending_queue.purge())
+
+    def retry_pending(self) -> tuple[int, int]:
+        """Retry failed background tasks and indexing jobs."""
+        work = self._get_work_queue()
+        return (work.retry_failed() if work else 0, self._pending_queue.retry_failed())
+
     def pending_count(self) -> int:
         """Get count of pending summaries awaiting processing."""
         return self._pending_queue.count()
@@ -1482,6 +1469,17 @@ class BackgroundProcessingMixin:
         if wq is None:
             return 0
         return wq.count(claimable_only=claimable_only)
+
+    def _restore_guard(self):
+        """Prevent an old local workflow from writing into a replaced store.
+
+        Only replacement and background workflows take this lock. Interactive
+        reads and edits continue during long provider calls.
+        """
+        if not self._is_local:
+            return nullcontext()
+        from .model_lock import ModelLock
+        return ModelLock(self._store_path / ".restore.lock")
 
     def process_pending_work(
         self,
@@ -1496,14 +1494,20 @@ class BackgroundProcessingMixin:
         if wq is None:
             return {"claimed": 0, "processed": 0, "failed": 0, "dead_lettered": 0, "errors": []}
         from .work_processor import process_work_batch
-        return process_work_batch(
-            self,
-            wq,
-            limit=limit,
-            worker_id=worker_id,
-            shutdown_check=shutdown_check,
-            lease_seconds=lease_seconds,
-        )
+        with self._restore_guard():
+            pending = getattr(self._document_store, "pending_restore", None)
+            if callable(pending):
+                cutover = pending(self._resolve_doc_collection())
+                if cutover:
+                    self._finish_replacement(cutover)
+            return process_work_batch(
+                self,
+                wq,
+                limit=limit,
+                worker_id=worker_id,
+                shutdown_check=shutdown_check,
+                lease_seconds=lease_seconds,
+            )
 
     def pending_stats(self) -> dict:
         """Get pending summary queue statistics.

@@ -2550,9 +2550,9 @@ def _daemon_command_impl(
     *,
     stop: Annotated[bool, typer.Option("--stop", help="Stop the background daemon")] = False,
     list_items: Annotated[bool, typer.Option("--list", "-l", help="List pending work items")] = False,
-    reindex: Annotated[bool, typer.Option("--reindex", help="Enqueue all items for re-embedding")] = False,
+    reindex: Annotated[bool, typer.Option("--reindex", help="Enqueue all notes for re-embedding")] = False,
     retry: Annotated[bool, typer.Option("--retry", help="Reset failed items back to pending")] = False,
-    purge: Annotated[bool, typer.Option("--purge", help="Delete all pending work items")] = False,
+    purge: Annotated[bool, typer.Option("--purge", help="Discard waiting tasks in both queues, keeping active jobs")] = False,
     daemon: bool = False,
     bind_host: str | None = None,
     advertised_url: str | None = None,
@@ -2606,9 +2606,9 @@ def _daemon_command_impl(
 
     if list_items:
         store_path = _resolved_store_path()
-        _console_support.print_pending_list_lightweight(store_path)
-        # Ensure daemon is running so pending items get processed
-        _daemon_client.get_port(_global_store)
+        _console_support.print_pending_list_lightweight(
+            store_path, config_dir=_config_dir_for_store(),
+        )
         return
 
     kp = _api.Keeper(store_path=_resolved_store_path() if _global_store else None)
@@ -2624,17 +2624,16 @@ def _daemon_command_impl(
 
     try:
         if purge:
-            wq = kp._get_work_queue()
-            n = wq.purge()
-            typer.echo(f"Purged {n} pending work items.", err=True)
+            work, pending = kp.purge_pending()
+            typer.echo(f"Purged {work} work queue tasks and {pending} pending queue tasks.", err=True)
             return
 
         if retry:
-            n = kp._pending_queue.retry_failed()
-            if n:
-                typer.echo(f"Reset {n} failed items back to pending.", err=True)
+            work, pending = kp.retry_pending()
+            if work or pending:
+                typer.echo(f"Reset {work} work queue tasks and {pending} pending queue tasks.", err=True)
             else:
-                typer.echo("No failed items to retry.", err=True)
+                typer.echo("No failed tasks to retry.", err=True)
                 return
 
         if reindex:
@@ -2664,9 +2663,9 @@ def _daemon_command_impl(
 def daemon(
     stop: Annotated[bool, typer.Option("--stop", help="Stop the background daemon")] = False,
     list_items: Annotated[bool, typer.Option("--list", "-l", help="List pending work items")] = False,
-    reindex: Annotated[bool, typer.Option("--reindex", help="Enqueue all items for re-embedding")] = False,
+    reindex: Annotated[bool, typer.Option("--reindex", help="Enqueue all notes for re-embedding")] = False,
     retry: Annotated[bool, typer.Option("--retry", help="Reset failed items back to pending")] = False,
-    purge: Annotated[bool, typer.Option("--purge", help="Delete all pending work items")] = False,
+    purge: Annotated[bool, typer.Option("--purge", help="Discard waiting tasks in both queues, keeping active jobs")] = False,
     bind: Annotated[Optional[str], typer.Option("--bind", help="Bind host for the daemon HTTP server")] = None,
     advertised_url: Annotated[Optional[str], typer.Option(
         "--advertised-url",
@@ -2696,9 +2695,9 @@ def daemon(
 def pending(
     stop: Annotated[bool, typer.Option("--stop", help="Stop the background daemon")] = False,
     list_items: Annotated[bool, typer.Option("--list", "-l", help="List pending work items")] = False,
-    reindex: Annotated[bool, typer.Option("--reindex", help="Enqueue all items for re-embedding")] = False,
+    reindex: Annotated[bool, typer.Option("--reindex", help="Enqueue all notes for re-embedding")] = False,
     retry: Annotated[bool, typer.Option("--retry", help="Reset failed items back to pending")] = False,
-    purge: Annotated[bool, typer.Option("--purge", help="Delete all pending work items")] = False,
+    purge: Annotated[bool, typer.Option("--purge", help="Discard waiting tasks in both queues, keeping active jobs")] = False,
     daemon: Annotated[bool, typer.Option("--daemon", hidden=True, help="Run as background daemon")] = False,
 ):
     """Hidden compatibility alias for older daemon workflows."""

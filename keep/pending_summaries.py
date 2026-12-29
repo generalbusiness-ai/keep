@@ -20,6 +20,7 @@ import logging
 import os
 import sqlite3
 import threading
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -54,6 +55,7 @@ class PendingSummary:
     task_type: str = "summarize"
     metadata: dict = field(default_factory=dict)
     delegated_at: str | None = None
+    claim_token: str | None = None
 
 
 class PendingSummaryQueue:
@@ -103,6 +105,7 @@ class PendingSummaryQueue:
                 status TEXT DEFAULT 'pending',
                 claimed_by TEXT,
                 claimed_at TEXT,
+                claim_token TEXT,
                 last_error TEXT,
                 retry_after TEXT,
                 PRIMARY KEY (id, collection, task_type)
@@ -142,8 +145,11 @@ class PendingSummaryQueue:
                     status TEXT DEFAULT 'pending',
                     claimed_by TEXT,
                     claimed_at TEXT,
+                    claim_token TEXT,
                     last_error TEXT,
                     retry_after TEXT,
+                    remote_task_id TEXT,
+                    delegated_at TEXT,
                     PRIMARY KEY (id, collection, task_type)
                 )
             """)
@@ -187,6 +193,7 @@ class PendingSummaryQueue:
                     status TEXT DEFAULT 'pending',
                     claimed_by TEXT,
                     claimed_at TEXT,
+                    claim_token TEXT,
                     last_error TEXT,
                     retry_after TEXT,
                     remote_task_id TEXT,
@@ -248,6 +255,12 @@ class PendingSummaryQueue:
             _add_column("retry_after")
             self._conn.commit()
 
+        # A PID and timestamp can repeat across retries and replacements.
+        # A new dequeue gets a fresh token, even for the same note.
+        if "claim_token" not in columns:
+            _add_column("claim_token")
+            self._conn.commit()
+
         # Add delegation tracking columns (Phase 3)
         if "remote_task_id" not in columns:
             _add_column("remote_task_id")
@@ -270,7 +283,7 @@ class PendingSummaryQueue:
         for task_type, threshold in STALE_CLAIM_SECONDS_BY_TYPE.items():
             cursor = self._conn.execute("""
                 UPDATE pending_summaries
-                SET status = 'pending', claimed_by = NULL, claimed_at = NULL
+                SET status = 'pending', claimed_by = NULL, claimed_at = NULL, claim_token = NULL
                 WHERE status = 'processing'
                   AND task_type = ?
                   AND claimed_at IS NOT NULL
@@ -280,7 +293,7 @@ class PendingSummaryQueue:
         # Default threshold for all other task types
         cursor = self._conn.execute("""
             UPDATE pending_summaries
-            SET status = 'pending', claimed_by = NULL, claimed_at = NULL
+            SET status = 'pending', claimed_by = NULL, claimed_at = NULL, claim_token = NULL
             WHERE status = 'processing'
               AND task_type NOT IN ({})
               AND claimed_at IS NOT NULL
@@ -361,6 +374,7 @@ class PendingSummaryQueue:
         after success or fail() to return to pending.
         """
         pid = str(os.getpid())
+        token = uuid.uuid4().hex
         now = datetime.now(timezone.utc).isoformat()
 
         with self._lock:
@@ -399,19 +413,20 @@ class PendingSummaryQueue:
                         attempts=row[4],
                         task_type=row[5] or "summarize",
                         metadata=meta,
+                        claim_token=token,
                     ))
 
                 # Claim them atomically
                 if items:
                     keys = [
-                        (pid, now, item.id, item.collection, item.task_type)
+                        (pid, now, token, item.id, item.collection, item.task_type)
                         for item in items
                     ]
                     self._conn.executemany("""
                         UPDATE pending_summaries
                         SET status = 'processing',
                             claimed_by = ?,
-                            claimed_at = ?,
+                            claimed_at = ?, claim_token = ?,
                             attempts = attempts + 1
                         WHERE id = ? AND collection = ? AND task_type = ?
                     """, keys)
@@ -423,20 +438,44 @@ class PendingSummaryQueue:
 
         return items
 
+    def owns_claim(self, item: PendingSummary) -> bool:
+        """Check whether this result still belongs to the queued generation."""
+        with self._lock:
+            return self._conn.execute("""
+                SELECT 1 FROM pending_summaries
+                WHERE id = ? AND collection = ? AND task_type = ? AND claim_token = ?
+                  AND status IN ('processing', 'delegated')
+            """, (item.id, item.collection, item.task_type, item.claim_token)).fetchone() is not None
+
+    def release_claim(self, item: PendingSummary) -> None:
+        """A changed note or interrupted batch should retry without backoff."""
+        with self._lock:
+            self._conn.execute("""
+                UPDATE pending_summaries
+                SET status = 'pending', claimed_by = NULL, claimed_at = NULL,
+                    claim_token = NULL, attempts = max(attempts - 1, 0)
+                WHERE id = ? AND collection = ? AND task_type = ? AND claim_token = ?
+                  AND status = 'processing'
+            """, (item.id, item.collection, item.task_type, item.claim_token))
+            self._conn.commit()
+
     def complete(
-        self, id: str, collection: str, task_type: str = "summarize"
+        self, id: str, collection: str, task_type: str = "summarize",
+        *, claim_token: str | None = None,
     ) -> None:
         """Remove an item from the queue after successful processing."""
         with self._lock:
             self._conn.execute("""
                 DELETE FROM pending_summaries
                 WHERE id = ? AND collection = ? AND task_type = ?
-            """, (id, collection, task_type))
+                  AND (? IS NULL OR claim_token = ?)
+            """, (id, collection, task_type, claim_token, claim_token))
             self._conn.commit()
 
     def fail(
         self, id: str, collection: str, task_type: str = "summarize",
         error: str | None = None,
+        *, claim_token: str | None = None,
     ) -> None:
         """Release a claimed item back to pending with exponential backoff.
 
@@ -448,11 +487,14 @@ class PendingSummaryQueue:
             # Read current attempt count to compute backoff
             cursor = self._conn.execute(
                 "SELECT attempts FROM pending_summaries "
-                "WHERE id = ? AND collection = ? AND task_type = ?",
-                (id, collection, task_type),
+                "WHERE id = ? AND collection = ? AND task_type = ? "
+                "AND (? IS NULL OR claim_token = ?)",
+                (id, collection, task_type, claim_token, claim_token),
             )
             row = cursor.fetchone()
-            attempts = row[0] if row else 1
+            if row is None:
+                return
+            attempts = row[0] or 1
 
             delay = min(BACKOFF_BASE_SECONDS * (2 ** (attempts - 1)), BACKOFF_MAX_SECONDS)
             now = datetime.now(timezone.utc)
@@ -460,10 +502,11 @@ class PendingSummaryQueue:
 
             self._conn.execute("""
                 UPDATE pending_summaries
-                SET status = 'pending', claimed_by = NULL, claimed_at = NULL,
+                SET status = 'pending', claimed_by = NULL, claimed_at = NULL, claim_token = NULL,
                     last_error = ?, retry_after = ?
                 WHERE id = ? AND collection = ? AND task_type = ?
-            """, (error, retry_at, id, collection, task_type))
+                  AND (? IS NULL OR claim_token = ?)
+            """, (error, retry_at, id, collection, task_type, claim_token, claim_token))
             self._conn.commit()
 
             logger.info(
@@ -474,6 +517,7 @@ class PendingSummaryQueue:
     def abandon(
         self, id: str, collection: str, task_type: str = "summarize",
         error: str | None = None,
+        *, claim_token: str | None = None,
     ) -> None:
         """Move an item to 'failed' status (dead letter).
 
@@ -481,13 +525,16 @@ class PendingSummaryQueue:
         is preserved with its error message for diagnosis, not deleted.
         """
         with self._lock:
-            self._conn.execute("""
+            cursor = self._conn.execute("""
                 UPDATE pending_summaries
-                SET status = 'failed', claimed_by = NULL, claimed_at = NULL,
+                SET status = 'failed', claimed_by = NULL, claimed_at = NULL, claim_token = NULL,
                     last_error = ?
                 WHERE id = ? AND collection = ? AND task_type = ?
-            """, (error, id, collection, task_type))
+                  AND (? IS NULL OR claim_token = ?)
+            """, (error, id, collection, task_type, claim_token, claim_token))
             self._conn.commit()
+            if not cursor.rowcount:
+                return
             logger.warning("Abandoned %s/%s (%s): %s", collection, id, task_type, error or "max attempts")
 
     def mark_delegated(
@@ -496,6 +543,7 @@ class PendingSummaryQueue:
         collection: str,
         task_type: str,
         remote_task_id: str,
+        *, claim_token: str | None = None,
     ) -> None:
         """Mark an item as delegated to a remote service.
 
@@ -510,7 +558,8 @@ class PendingSummaryQueue:
                     remote_task_id = ?,
                     delegated_at = ?
                 WHERE id = ? AND collection = ? AND task_type = ?
-            """, (remote_task_id, now, id, collection, task_type))
+                  AND (? IS NULL OR claim_token = ?)
+            """, (remote_task_id, now, id, collection, task_type, claim_token, claim_token))
             self._conn.commit()
 
     def list_delegated(self) -> list[PendingSummary]:
@@ -521,7 +570,7 @@ class PendingSummaryQueue:
         with self._lock:
             cursor = self._conn.execute("""
                 SELECT id, collection, content, queued_at, attempts,
-                       task_type, metadata, remote_task_id, delegated_at
+                       task_type, metadata, remote_task_id, delegated_at, claim_token
                 FROM pending_summaries
                 WHERE status = 'delegated'
                 ORDER BY delegated_at ASC
@@ -544,6 +593,7 @@ class PendingSummaryQueue:
                     task_type=row[5] or "summarize",
                     metadata=meta,
                     delegated_at=row[8],
+                    claim_token=row[9],
                 ))
         return items
 
@@ -661,7 +711,7 @@ class PendingSummaryQueue:
             cursor = self._conn.execute("""
                 UPDATE pending_summaries
                 SET status = 'pending', attempts = 0, claimed_by = NULL,
-                    claimed_at = NULL, last_error = NULL, retry_after = NULL
+                    claimed_at = NULL, claim_token = NULL, last_error = NULL, retry_after = NULL
                 WHERE status = 'failed'
             """)
             self._conn.commit()
@@ -735,6 +785,14 @@ class PendingSummaryQueue:
                 "DELETE FROM pending_summaries WHERE collection = ? AND queued_at <= ?",
                 (collection, cutover),
             )
+            self._conn.commit()
+            return cursor.rowcount
+
+    def purge(self) -> int:
+        """Discard waiting work only, preserving active and failed jobs."""
+        with self._lock:
+            self._recover_stale_claims()
+            cursor = self._conn.execute("DELETE FROM pending_summaries WHERE status = 'pending'")
             self._conn.commit()
             return cursor.rowcount
 
