@@ -103,7 +103,7 @@ from .types import (
     iter_tag_pairs, note_display_name, normalize_edge_value, set_tag_values, tag_values, parse_ref, format_ref,
     SYSTEM_TAG_PREFIX, local_date, utc_now,
     parse_utc_timestamp, validate_tag_key, validate_id, normalize_id, is_part_id, parse_version_ref,
-    is_system_id, file_uri_to_path,
+    is_system_id, file_uri_to_path, excludes_embeddings,
     MAX_TAG_VALUE_LENGTH,
     repair_surrogate_text,
 )
@@ -1709,12 +1709,16 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
                     self._restore_current_edges_without_backfill(
                         doc_id, record.tags, doc_coll, summary=record.summary, create_stubs=False,
                     )
+                if excludes_embeddings(record.tags):
+                    continue
                 batch.append((doc_id, doc_coll, record.summary, "reindex",
                               {"tags": dict(record.tags)}))
                 enqueued += 1
 
                 # Enqueue version reindex
                 for vi in versions_by_id.get(doc_id, []):
+                    if excludes_embeddings(vi.tags):
+                        continue
                     version_id = f"{doc_id}@v{vi.version}"
                     batch.append((version_id, doc_coll, vi.summary, "reindex",
                                   {"version": vi.version, "base_id": doc_id,
@@ -2822,6 +2826,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         created_at: Optional[str] = None,
         force: bool = False,
         queue_summarize: bool = True,
+        index: bool | None = None,
         _body_authority: str | None = None,
     ) -> Item:
         """Core upsert logic used by put()."""
@@ -2831,7 +2836,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             return self.__upsert_impl(
                 id, content, tags=tags, summary=summary,
                 system_tags=system_tags, created_at=created_at,
-                force=force, queue_summarize=queue_summarize,
+                force=force, queue_summarize=queue_summarize, index=index,
                 _body_authority=_body_authority,
             )
 
@@ -2926,6 +2931,8 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
                 content_hash_full=content_hash_full,
             )
 
+        if excludes_embeddings(existing_tags):
+            return
         if embed:
             chroma_coll = self._resolve_chroma_collection()
             try:
@@ -2965,6 +2972,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         created_at: Optional[str] = None,
         force: bool = False,
         queue_summarize: bool = True,
+        index: bool | None = None,
         _body_authority: str | None = None,
     ) -> Item:
         content = repair_surrogate_text(content)
@@ -2993,6 +3001,15 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             if existing:
                 existing_tags = filter_non_system_tags(existing.tags)
 
+        # Preserve explicit indexing policy across ordinary content edits.
+        # An adapter can turn it back on, even for unchanged text.
+        was_excluded = bool(existing_doc and excludes_embeddings(existing_doc.tags))
+        excluded = was_excluded if index is None else not index
+        if excluded:
+            system_tags["_no_index"] = "true"
+        if excluded != was_excluded:
+            force = True
+
         # Preserve analysis watermark across puts (incremental analysis needs
         # the version baseline even when content changes).
         _prev_analyzed_version = None
@@ -3012,7 +3029,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
                 doc_coll, id, new_hash,
             )
             if restored_version is not None:
-                if self._config.embedding is not None and not is_system_id(id):
+                if self._config.embedding is not None and not is_system_id(id) and not excluded:
                     restored_embedding = self._store.get_embedding(
                         chroma_coll,
                         f"{id}@v{restored_version.version}",
@@ -3144,7 +3161,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         max_len = self._config.max_summary_length
 
         _has_embeddings = self._config.embedding is not None
-        should_index = _has_embeddings and not is_system_doc
+        should_index = _has_embeddings and not is_system_doc and not excluded
 
         # Cloud mode: defer embedding to background worker for faster response.
         # The doc store write happens immediately; the note is findable by
@@ -3160,7 +3177,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
                 content_hash_full=new_hash_full,
                 created_at=created_at,
             )
-            if is_system_doc:
+            if is_system_doc or excluded:
                 self._store.delete(chroma_coll, id, delete_versions=True)
                 return _record_to_item(result, changed=not content_unchanged)
             # Try embedding dedup before enqueueing (saves network round-trip)
@@ -3357,7 +3374,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
                             "tags": dict(existing_doc.tags),
                         },
                     )
-        elif is_system_doc:
+        elif is_system_doc or excluded:
             self._store.delete(chroma_coll, id, delete_versions=True)
 
         with _tracer.start_as_current_span("edge_tags"):
@@ -5097,7 +5114,9 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             raise ValueError(f"Version changed while undoing {id}. Check the note and try again.")
 
         # Update ChromaDB: replace current with restored version's data
-        if archived_embedding:
+        if excludes_embeddings(restored.tags):
+            self._store.delete(chroma_coll, id, delete_versions=True)
+        elif archived_embedding:
             self._store.upsert(
                 collection=chroma_coll, id=id,
                 embedding=archived_embedding,
@@ -5354,6 +5373,12 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             self._document_store.delete_parts(doc_coll, changed)
             self._store.delete_parts(chroma_coll, changed)
 
+        excluded_heads = {name} if excludes_embeddings(saved_tags) else set()
+        if new_source and excludes_embeddings(new_source.tags):
+            excluded_heads.add(source_id)
+        for target in excluded_heads:
+            self._store.delete(chroma_coll, target, delete_versions=True)
+
         # Keep batches bounded even for long journals. Read the source head
         # before promoting its replacement, and never delete target vectors.
         for start in range(0, len(moves), 200):
@@ -5364,6 +5389,9 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             ready, pending = [], []
             for old, target, version, record, tag_map in batch:
                 key = f"{target}@v{version}" if version else target
+                if target in excluded_heads or excludes_embeddings(tag_map):
+                    obsolete.append(key)
+                    continue
                 entry = entries.get(old) or {}
                 metadata = {"tags": dict(tag_map)}
                 if version:
@@ -6062,7 +6090,8 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         """Append new analysis parts without deleting existing ones."""
         chroma_coll = self._resolve_chroma_collection()
         max_part = self._document_store.max_part_num(doc_coll, id)
-        embed = self._get_embedding_provider()
+        head = self._document_store.get(doc_coll, id)
+        embed = None if head and excludes_embeddings(head.tags) else self._get_embedding_provider()
         now = utc_now()
 
         # Parts do NOT inherit parent tags — see analyze.py for the
@@ -6084,7 +6113,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             )
             self._document_store.upsert_single_part(doc_coll, id, part)
 
-            if summary:
+            if summary and embed is not None:
                 embedding = embed.embed(summary)
                 self._store.upsert_part(
                     chroma_coll, id, i,
@@ -6762,9 +6791,8 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         indexed_doc_ids = [doc_id for doc_id in doc_ids if not is_system_id(doc_id)]
         missing_from_chroma_raw = self._store.find_missing_ids(chroma_coll, indexed_doc_ids)
         missing_records: dict[str, Any] = {}
-        for doc_id in missing_from_chroma_raw:
-            rec = ds.get(doc_coll, doc_id)
-            if rec and rec.summary:
+        for doc_id, rec in ds.get_many(doc_coll, list(missing_from_chroma_raw)).items():
+            if rec.summary and not excludes_embeddings(rec.tags):
                 missing_records[doc_id] = rec
 
         # Indexed system-note rows are stale by definition and should be

@@ -137,6 +137,11 @@ def parse_version_ref(id: str) -> tuple[str, int | None]:
     return id[:m.start()], int(m.group(1))
 
 
+def excludes_embeddings(tags: dict) -> bool:
+    """An explicit opt-out applies to the note, its parts and its history."""
+    return tags.get("_no_index") == "true"
+
+
 def is_system_id(id: str | None) -> bool:
     """Return True when an item ID is a dot-prefixed system document ID."""
     return bool(id and id.startswith("."))

@@ -29,6 +29,7 @@ from .types import (
     casefold_tags_for_index,
     filter_non_system_tags,
     is_system_id,
+    excludes_embeddings,
     normalize_id,
     tag_values,
     utc_now,
@@ -959,29 +960,10 @@ class BackgroundProcessingMixin:
 
         # Get current doc record (may have been deleted before we got here)
         doc = self._document_store.get(doc_coll, item.id)
-        if doc is None:
+        if doc is None or excludes_embeddings(doc.tags):
             return
 
         content_changed = (item.metadata or {}).get("content_changed", False)
-
-        # Archive old embedding before overwriting (version archival)
-        if content_changed:
-            old_embedding = self._store.get_embedding(chroma_coll, item.id)
-            max_ver = self._document_store.max_version(doc_coll, item.id)
-            if max_ver > 0 and old_embedding is not None:
-                # Get the archived version's metadata for the versioned entry
-                archived = self._document_store.get_version(
-                    doc_coll, item.id, offset=1
-                )
-                if archived:
-                    self._store.upsert_version(
-                        collection=chroma_coll,
-                        id=item.id,
-                        version=max_ver,
-                        embedding=old_embedding,
-                        summary=archived.summary,
-                        tags=casefold_tags_for_index(archived.tags),
-                    )
 
         # Compute embedding (try dedup first)
         embedding = self._try_dedup_embedding(
@@ -996,6 +978,25 @@ class BackgroundProcessingMixin:
             if self._document_store.get(doc_coll, item.id) != doc:
                 self._release_pending_claim(item)
                 return False
+            # Archive old embedding before overwriting (version archival)
+            if content_changed:
+                old_embedding = self._store.get_embedding(chroma_coll, item.id)
+                max_ver = self._document_store.max_version(doc_coll, item.id)
+                if max_ver > 0 and old_embedding is not None:
+                    # Get the archived version's metadata for the versioned entry
+                    archived = self._document_store.get_version(
+                        doc_coll, item.id, offset=1
+                    )
+                    if archived and not excludes_embeddings(archived.tags):
+                        self._store.upsert_version(
+                            collection=chroma_coll,
+                            id=item.id,
+                            version=max_ver,
+                            embedding=old_embedding,
+                            summary=archived.summary,
+                            tags=casefold_tags_for_index(archived.tags),
+                        )
+
             self._store.upsert(
                 collection=chroma_coll,
                 id=item.id,
@@ -1012,6 +1013,10 @@ class BackgroundProcessingMixin:
         version, part_num = meta.get("version"), meta.get("part_num")
         if is_system_id(item.id):
             return None
+        if base_id is not None:
+            head = self._document_store.get(item.collection, base_id)
+            if head and excludes_embeddings(head.tags):
+                return None
         entry = {
             "item": item,
             "id": item.id,
@@ -1027,7 +1032,7 @@ class BackgroundProcessingMixin:
         else:
             record = self._document_store.get(item.collection, item.id)
             entry.update(kind="doc")
-        if record is None or not record.summary.strip():
+        if record is None or not record.summary.strip() or excludes_embeddings(record.tags):
             return None
         tags = dict(record.tags)
         tags.setdefault("_created", record.created_at)

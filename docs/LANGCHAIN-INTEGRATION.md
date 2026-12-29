@@ -19,7 +19,7 @@ You still need an embedding/summarization provider configured — see [QUICKSTAR
 
 ### KeepStore — LangGraph BaseStore
 
-Maps LangGraph's namespace/key model to Keep's document model:
+`KeepStore` saves each LangGraph value as a Keep note.
 
 ```python
 from keep.langchain import KeepStore
@@ -65,7 +65,7 @@ store = KeepStore(namespace_keys=["category", "user"])
 These become regular Keep tags — visible to CLI, searchable, filterable:
 
 ```bash
-keep list --tag user=alice            # Find LangGraph-managed items
+keep list --tag user=alice            # Find notes for Alice
 keep find "auth" -t category=memories # Search within a namespace
 ```
 
@@ -76,12 +76,25 @@ Configure in `keep.toml` instead of code:
 namespace_keys = ["category", "user"]
 ```
 
+#### Keys and upgrades
+
+Keep preserves ordinary IDs such as `team/project/fact`. A slash inside a key or a namespace component is encoded as `%2F`. For example, the key `"project/fact"` in `("team",)` becomes `team/project%2Ffact`. It can coexist with the key `"fact"` in `("team", "project")`. Keep records the full namespace even when only some levels have tag names.
+
+Existing notes keep their IDs and history. Keep uses the original namespace tags to read older notes and records the full key on the next write. If a legacy note could represent more than one key, Keep raises `ValueError` with the note ID before changing it. Check the original application and its namespace settings, then confirm the intended split once. For example, if the old ID `team/project/fact` used a one-level namespace, run this on the original store.
+
+```python
+store.identify_legacy_key(("team",), "project/fact")
+```
+
+This records the split without rewriting the text or moving the note. If an older write already replaced a value, check the note's history or a backup for the earlier version.
+
 #### Value mapping
 
-- `value["content"]` becomes Keep's document text (configurable via `content_key`)
-- Other string values become tags
-- Non-string values are preserved in a `_keep_data` system tag (JSON)
-- The `_source=langchain` system tag marks KeepStore-managed items
+- `value["content"]` supplies the note text. Set `content_key` to use another field.
+- Other string values become tags where possible. Keep saves the remaining values in `_keep_data` as JSON.
+- `_source=langchain` identifies notes managed by `KeepStore`.
+- `index=False` skips embedding and removes existing vectors for the note, versions and parts. You can still use `get()` and search without a query. The text stays in Keep and can appear in full-text searches. A later indexed put enables embedding again.
+- `search(..., limit=10, offset=10)` returns the second page of matching notes.
 
 ### KeepNotesToolkit — LangChain Tools
 
@@ -142,7 +155,7 @@ store = KeepStore(user_id="alice")
 # All put/search/list operations auto-filter by user=alice
 ```
 
-Combined with `required_tags` in config, this enforces per-user isolation:
+You can also require a `user` tag on every write to the store.
 
 ```toml
 [tags]
@@ -155,7 +168,7 @@ With this config, `put()` calls without a `user` tag raise `ValueError`. Scoped 
 
 This is an initial integration. Known limitations:
 
-- `list_namespaces()` scans up to 10K items (sufficient for most use cases)
+- `list_namespaces()` reads all managed notes in batches, so large stores can take longer.
 - Search `filter` supports exact-match equality only (operator filters like `$gt` are not supported)
 - KeepStore operations are synchronous; `abatch()` wraps the sync implementation
 - The `langchain-keep` shim re-exports from `keep.langchain` — no additional functionality

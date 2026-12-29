@@ -4,7 +4,7 @@ Maps LangGraph's namespace/key model to Keep's document model using
 configurable positional tag mapping:
 
 - Namespace components become regular Keep tags via ``namespace_keys``
-- Document IDs are namespace/key paths joined by "/"
+- Note IDs join percent-encoded namespace components and keys with "/"
 - ``value[content_key]`` becomes Keep text; other string values become tags
 - Search uses Keep's vector similarity with tag pre-filtering
 
@@ -38,6 +38,7 @@ import json
 import logging
 from datetime import datetime, timezone
 from typing import Any, Iterable
+from urllib.parse import quote
 
 try:
     from langgraph.store.base import (
@@ -57,7 +58,7 @@ except ImportError as e:
     ) from e
 
 from keep.api import Keeper
-from keep.types import Item as KeepItem, parse_utc_timestamp
+from keep.types import Item as KeepItem, excludes_embeddings, parse_utc_timestamp, validate_id
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +66,9 @@ logger = logging.getLogger(__name__)
 
 _SOURCE_TAG = "_source"        # Keep convention: provenance marker
 _SOURCE_VALUE = "langchain"    # Identifies KeepStore-managed items
-_DATA_TAG = "_keep_data"       # JSON for non-string value entries
+_DATA_TAG = "_keep_data"       # JSON for value entries not represented as tags
+_ADDRESS_TAG = "_keep_address"  # Original namespace and key, including unmapped levels
+_FIELDS_TAG = "_keep_fields"    # Value keys, independent of extra tags on the note
 
 # Default namespace key mapping: single-level user scoping
 _DEFAULT_NS_KEYS: list[str] = ["user"]
@@ -80,8 +83,15 @@ _Op = GetOp | SearchOp | PutOp | ListNamespacesOp
 # ── Helpers ───────────────────────────────────────────────────────────
 
 def _namespace_to_id(namespace: tuple[str, ...], key: str) -> str:
-    """Join namespace tuple and key into a Keep document ID."""
-    return "/".join((*namespace, key))
+    """Keep simple paths readable while escaping delimiters and selectors."""
+    def component(value: str) -> str:
+        # "!" is reserved for the empty component and collision prefixes.
+        escaped = quote(value, safe="") or "!"
+        if escaped.startswith("."):
+            return "%2E" + escaped[1:]
+        return escaped
+
+    return "/".join(component(part) for part in (*namespace, key))
 
 
 def _id_to_namespace_key(
@@ -234,7 +244,6 @@ class KeepStore(BaseStore):
             self._keeper = keeper
         else:
             self._keeper = Keeper(store_path=store)
-            self._keeper._get_embedding_provider()
         self._user_id = user_id
         # Resolve namespace_keys: explicit > config > default
         if namespace_keys is not None:
@@ -274,20 +283,78 @@ class KeepStore(BaseStore):
 
     # ── Op handlers ──────────────────────────────────────────────────
 
+    def _owned(self, item) -> bool:
+        return item.tags.get(_SOURCE_TAG) == _SOURCE_VALUE and (
+            not self._user_id or item.tags.get("user") == self._user_id
+        )
+
+    def _address(self, item) -> tuple[tuple[str, ...], str]:
+        """Read a stored key, consulting namespace tags only for legacy notes."""
+        marker = item.tags.get(_ADDRESS_TAG)
+        if marker:
+            parts = json.loads(marker)
+            if not isinstance(parts, list) or not parts or not all(isinstance(p, str) for p in parts):
+                raise ValueError(f"Invalid LangGraph address on note {item.id!r}")
+            return tuple(parts[:-1]), parts[-1]
+
+        # Old IDs did not escape slashes. Mapped tags can identify the
+        # boundary unless all positions are used and more separators remain.
+        ns = _tags_to_namespace(item.tags, self._namespace_keys)
+        prefix = "/".join(ns) + "/" if ns else ""
+        key = item.id.removeprefix(prefix)
+        if not item.id.startswith(prefix) or (len(ns) == len(self._namespace_keys) and "/" in key):
+            raise ValueError(
+                f"Ambiguous legacy LangGraph note {item.id!r}. "
+                "Confirm the namespace and key with KeepStore.identify_legacy_key()."
+            )
+        return ns, key
+
+    def _locate(self, namespace: tuple[str, ...], key: str):
+        """Prefer existing identities, preserving legacy history in place."""
+        canonical = _namespace_to_id(namespace, key)
+        legacy = "/".join((*namespace, key))
+        # A legacy compound key or a plain Keep note may occupy the new ID.
+        # Always check the alternate too, even if the old occupant was deleted.
+        alternate = f"!lg-{quote(self._user_id or '', safe='')}!/{canonical}"
+        ids = list(dict.fromkeys((canonical, alternate, legacy)))
+        rows = self._keeper._document_store.get_many(self._keeper._resolve_doc_collection(), ids)
+        for note_id in ids:
+            row = rows.get(note_id)
+            if row is not None and self._owned(row) and self._address(row) == (namespace, key):
+                return note_id, row
+        for note_id in (canonical, alternate):
+            if note_id not in rows:
+                validate_id(note_id)
+                return note_id, None
+        raise ValueError(f"LangGraph note ID already in use: {canonical!r}")
+
+    def identify_legacy_key(self, namespace: tuple[str, ...], key: str) -> None:
+        """Record a known legacy boundary without moving or rewriting content."""
+        legacy = "/".join((*namespace, key))
+        collection = self._keeper._resolve_doc_collection()
+        store = self._keeper._document_store
+        row = store.get(collection, legacy)
+        if not row or not self._owned(row) or _ADDRESS_TAG in row.tags:
+            raise ValueError(f"Not an unresolved LangGraph note: {legacy!r}")
+        mapped = _tags_to_namespace(row.tags, self._namespace_keys)
+        if namespace[:len(mapped)] != mapped:
+            raise ValueError(f"Namespace disagrees with the saved tags on {legacy!r}")
+        if not store.patch_head_tags(collection, legacy, {_ADDRESS_TAG: json.dumps([*namespace, key])}):
+            raise ValueError(f"Legacy note no longer exists: {legacy!r}")
+
     def _handle_get(self, op: GetOp) -> LGItem | None:
-        doc_id = _namespace_to_id(op.namespace, op.key)
+        doc_id, row = self._locate(op.namespace, op.key)
+        if row is None:
+            return None
         item = self._keeper.get(doc_id)
-        if item is None:
+        if item is None or not self._owned(item) or self._address(item) != (op.namespace, op.key):
             return None
         return self._to_lg_item(item, op.namespace, op.key)
 
     def _handle_search(self, op: SearchOp) -> list[SearchItem]:
-        # Tag filter from namespace prefix
-        filter_tags = (
-            _namespace_to_tags(op.namespace_prefix, self._namespace_keys)
-            if op.namespace_prefix
-            else {}
-        )
+        if op.limit <= 0:
+            return []
+        filter_tags = _namespace_to_tags(op.namespace_prefix, self._namespace_keys)
 
         # Merge LangGraph filter (simple key=value equality only)
         if op.filter:
@@ -300,31 +367,36 @@ class KeepStore(BaseStore):
                     continue
                 filter_tags[k] = str(v)
 
-        # Add user_id scoping
-        if self._user_id and "user" not in filter_tags:
+        filter_tags[_SOURCE_TAG] = _SOURCE_VALUE
+        if self._user_id:
             filter_tags["user"] = self._user_id
 
-        tags = filter_tags or None
-
-        if op.query:
-            items = self._keeper.find(op.query, tags=tags, limit=op.limit)
-        else:
-            items = self._keeper.list_items(tags=tags, limit=op.limit)
-
-        # Convert to SearchItems
-        results: list[SearchItem] = []
-        for item in items:
-            depth = _infer_depth(item.tags, self._namespace_keys)
-            ns, key = _id_to_namespace_key(item.id, depth)
-            results.append(self._to_search_item(item, ns, key))
-        return results
+        # Unmapped namespace levels and index opt-outs require a final check
+        # against the saved address. Apply the offset to eligible results.
+        end = op.offset + op.limit
+        limit = max(1, end)
+        while True:
+            if op.query:
+                items = self._keeper.find(op.query, tags=filter_tags, limit=limit)
+            else:
+                items = self._keeper.list_items(tags=filter_tags, limit=limit)
+            results: list[SearchItem] = []
+            for item in items:
+                if not self._owned(item) or (op.query and excludes_embeddings(item.tags)):
+                    continue
+                ns, key = self._address(item)
+                if ns[:len(op.namespace_prefix)] != op.namespace_prefix:
+                    continue
+                results.append(self._to_search_item(item, ns, key))
+            if len(results) >= end or len(items) < limit:
+                return results[op.offset:end]
+            limit *= 2
 
     def _handle_put(self, op: PutOp) -> None:
-        doc_id = _namespace_to_id(op.namespace, op.key)
-
+        doc_id, existing = self._locate(op.namespace, op.key)
         if op.value is None:
-            # Delete — PutOp with value=None
-            self._keeper.delete(doc_id)
+            if existing is not None:
+                self._keeper.delete(doc_id)
             return
 
         # --- Tags from namespace mapping ---
@@ -337,13 +409,17 @@ class KeepStore(BaseStore):
         for k, v in op.value.items():
             if k == self._content_key:
                 content = str(v) if v is not None else ""
-            elif isinstance(v, str):
+            elif (isinstance(v, str) and v.strip() and k.casefold() == k
+                    and k not in self._ns_keys_set and not k.startswith("_")
+                    and not (self._user_id and k == "user")):
                 user_tags[k] = v
+                if v != v.strip():
+                    non_string_data[k] = v
             else:
                 non_string_data[k] = v
 
         # user_id scoping
-        if self._user_id and "user" not in user_tags:
+        if self._user_id:
             user_tags["user"] = self._user_id
 
         # Enforce required_tags (mirrors Keeper.put() check).
@@ -356,61 +432,56 @@ class KeepStore(BaseStore):
             if missing:
                 raise ValueError(f"Required tags missing: {', '.join(missing)}")
 
-        # System tags (minimal: source marker + non-string overflow)
-        system_tags: dict[str, str] = {_SOURCE_TAG: _SOURCE_VALUE}
+        # New writes make the full address explicit. A legacy record keeps
+        # its original ID, links and history when it is next updated.
+        system_tags = {
+            _SOURCE_TAG: _SOURCE_VALUE,
+            _ADDRESS_TAG: json.dumps([*op.namespace, op.key], separators=(",", ":")),
+            _FIELDS_TAG: json.dumps(list(op.value), separators=(",", ":")),
+        }
+        fields = op.index if isinstance(op.index, list) else None
+        text = _extract_text(op.value, fields) if fields is not None or not content else content
+        if self._content_key in op.value and (
+            op.value[self._content_key] != text or len(content) > self._keeper._config.max_summary_length
+        ):
+            non_string_data[self._content_key] = op.value[self._content_key]
         if non_string_data:
-            system_tags[_DATA_TAG] = json.dumps(
-                non_string_data, separators=(",", ":")
-            )
+            system_tags[_DATA_TAG] = json.dumps(non_string_data, separators=(",", ":"))
 
-        # Determine content text for embedding
-        index = op.index if isinstance(op.index, list) else None
-        if op.index is False:
-            # Not indexed — store content as summary (no embedding generated)
-            summary_text = content or _extract_text(op.value, None) or op.key
-            self._keeper._upsert(
-                doc_id,
-                op.key,
-                tags=user_tags,
-                summary=summary_text,
-                system_tags=system_tags,
-            )
-        else:
-            embed_text = content
-            if isinstance(op.index, list):
-                embed_text = _extract_text(op.value, op.index)
-            elif not embed_text:
-                embed_text = _extract_text(op.value, None)
-
-            self._keeper._upsert(
-                doc_id,
-                embed_text,
-                tags=user_tags,
-                system_tags=system_tags,
-            )
+        # LangGraph put replaces the value. Remove old field tags as well,
+        # otherwise a filter could still select values no longer present.
+        if existing is not None:
+            previous = self._recover_value(existing)
+            for key in previous:
+                if key in existing.tags and not key.startswith("_") and key not in self._ns_keys_set:
+                    user_tags.setdefault(key, "")
+        self._keeper._upsert(
+            doc_id, text, tags=user_tags, system_tags=system_tags,
+            index=op.index is not False, queue_summarize=False,
+            # A value can change only in its JSON fields or indexing policy.
+            force=True,
+        )
 
     def _handle_list_namespaces(
         self,
         op: ListNamespacesOp,
     ) -> list[tuple[str, ...]]:
-        # Find all KeepStore-managed items via _source=langchain tag.
-        # Note: this is a full scan, capped at 10K items. Acceptable for
-        # stores with <10K KeepStore items. For scale, a _namespaces index
-        # table maintained on write would replace this scan.
-        items = self._keeper.list_items(
-            tags={_SOURCE_TAG: _SOURCE_VALUE}, limit=10000,
-        )
-
-        # Extract unique namespaces from tag values
+        # Page through the same source as get(), including namespaces deeper
+        # than the configured positional tags.
         seen: set[tuple[str, ...]] = set()
-        for item in items:
-            ns = _tags_to_namespace(item.tags, self._namespace_keys)
-
-            # Apply max_depth truncation
-            if op.max_depth is not None and len(ns) > op.max_depth:
-                ns = ns[: op.max_depth]
-
-            seen.add(ns)
+        offset = 0
+        while True:
+            rows = self._keeper._document_store.query_by_tag_value(
+                self._keeper._resolve_doc_collection(), _SOURCE_TAG, _SOURCE_VALUE,
+                limit=500, offset=offset,
+            )
+            for row in rows:
+                if self._owned(row):
+                    ns, _ = self._address(row)
+                    seen.add(ns[:op.max_depth])
+            if len(rows) < 500:
+                break
+            offset += len(rows)
 
         # Apply match conditions
         result = list(seen)
@@ -450,6 +521,9 @@ class KeepStore(BaseStore):
             except (json.JSONDecodeError, TypeError):
                 pass
 
+        fields = item.tags.get(_FIELDS_TAG)
+        if fields:
+            return {key: value[key] for key in json.loads(fields) if key in value}
         return value
 
     def _to_lg_item(

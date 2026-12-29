@@ -150,6 +150,9 @@ can query them directly.
 | `_summarized_hash` | summarize action | Content hash that was summarized — re-summarize when it changes |
 | `_analyzed_version` | analyze action | Version number that was analyzed — re-analyze when it changes |
 | `_content_length` | put | Length of the regularized content (for summary heuristics) |
+| `_no_index` | KeepStore | `true` excludes the note, versions and parts from embedding, including during a rebuild |
+| `_keep_address` | KeepStore | Original LangGraph namespace components followed by the key |
+| `_keep_fields`, `_keep_data` | KeepStore | Value field names and JSON data that cannot be recovered from the text or tags |
 | `_ocr_pages` | document provider | List of page indices flagged for background OCR |
 | `_supernode_reviewed` | review-supernodes flow | Timestamp marking a supernode factsheet that has been through the review pipeline |
 

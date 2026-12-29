@@ -365,7 +365,7 @@ def _apply_mutations(
                 # Parts go through part-specific storage, not _put_direct
                 base_id, part_num = parse_part_id(item_id)
                 from .document_store import PartInfo
-                from .types import utc_now
+                from .types import excludes_embeddings, utc_now
                 part = PartInfo(
                     part_num=part_num,
                     summary=str(mut.get("summary", "")),
@@ -373,6 +373,9 @@ def _apply_mutations(
                     created_at=utc_now(),
                 )
                 keeper._document_store.upsert_single_part(collection, base_id, part)
+                head = keeper._document_store.get(collection, base_id)
+                if head and excludes_embeddings(head.tags):
+                    continue
                 chroma_coll = keeper._resolve_chroma_collection()
                 embedding = keeper._get_embedding_provider().embed(part.summary)
                 keeper._store.upsert_part(
