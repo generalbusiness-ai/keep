@@ -188,7 +188,7 @@ export class KeepMcpTransport {
     this.transport = new StdioClientTransport(launch);
 
     const client = new Client(
-      { name: "keep-openclaw-plugin", version: "0.164.0" },
+      { name: "keep-openclaw-plugin", version: "0.165.0" },
       { capabilities: {} },
     );
 
