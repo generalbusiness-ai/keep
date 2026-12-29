@@ -13,7 +13,6 @@ import mimetypes
 import os
 import shutil
 import sys
-import importlib.metadata
 import importlib.resources
 import select
 import signal
@@ -36,6 +35,7 @@ from keep.types import (
 from keep.utils import _extract_markdown_frontmatter
 from keep.validate import state_doc_diagram
 
+from ._version import __version__
 from . import api as _api
 from .backup import checked_stream, validate_backup
 from . import console_support as _console_support
@@ -1363,10 +1363,7 @@ def _is_full() -> bool:
 
 def _version_callback(value: bool | None):
     if value:
-        try:
-            typer.echo(importlib.metadata.version("keep-skill"))
-        except Exception:
-            typer.echo("unknown")
+        typer.echo(__version__)
         raise typer.Exit()
 
 

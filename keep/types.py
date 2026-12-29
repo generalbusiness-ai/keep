@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Literal, Optional
 from urllib.parse import unquote, urlparse, urlunparse
 
+from ._version import __version__
+
 
 # System tag prefix - tags starting with this are managed by the system
 SYSTEM_TAG_PREFIX = "_"
@@ -28,12 +30,7 @@ INTERNAL_TAGS = frozenset({
 
 def user_agent() -> str:
     """Return the User-Agent string for outbound HTTP requests."""
-    try:
-        from importlib.metadata import version
-        ver = version("keep-skill")
-    except Exception:
-        ver = "dev"
-    return f"generalbusiness-ai/keep {ver}"
+    return f"generalbusiness-ai/keep {__version__}"
 
 
 def utc_now() -> str:

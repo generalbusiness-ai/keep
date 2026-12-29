@@ -5,7 +5,6 @@ directory/watch helpers, and the pending-daemon runtime used by the command
 app and other integrations.
 """
 
-import importlib.metadata
 import importlib.resources
 import json
 import logging
@@ -26,6 +25,7 @@ from typing import Any, Optional, TYPE_CHECKING
 import typer
 from typing_extensions import Annotated
 
+from ._version import __version__
 from .const import (
     DAEMON_IDLE_EXIT_SECONDS,
     DAEMON_PORT,
@@ -1582,7 +1582,7 @@ def run_pending_daemon(
             kp.close()
             return
 
-    _ver = _daemon_version()
+    _ver = __version__
     _daemon_logger.info(
         "Daemon started (pid=%d) keep-skill=%s python=%s store=%s",
         os.getpid(), _ver, sys.executable, kp._store_path,
@@ -1806,16 +1806,6 @@ def run_pending_daemon(
         if export_keeper is not kp:
             export_keeper.close()
         processor_lock.release()
-
-
-def _daemon_version() -> str:
-    """Best-effort package version for daemon lifecycle logging."""
-    try:
-        from importlib.metadata import version as _pkg_version
-
-        return _pkg_version("keep-skill")
-    except Exception:
-        return "unknown"
 
 
 def _start_daemon_query_server(
@@ -2549,13 +2539,9 @@ def doctor(
         typer.echo(f"  [WARN] {msg}")
 
     # 1. Environment
-    try:
-        kv = importlib.metadata.version("keep-skill")
-    except Exception:
-        kv = "?"
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     plat = f"{platform.system()} {platform.release()} ({platform.machine()})"
-    ok(f"Environment: Python {py_ver}, {plat}, keep-skill {kv}")
+    ok(f"Environment: Python {py_ver}, {plat}, keep-skill {__version__}")
 
     # 2. Key packages
     pkg_names = ["chromadb", "sentence_transformers", "torch", "pydantic", "sqlite3"]

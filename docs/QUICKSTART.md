@@ -4,6 +4,8 @@ This guide gets you from zero to semantic search in five minutes.
 
 ## Install
 
+Already using Keep locally? [Back up your store and stop the daemon before upgrading.](#upgrading-to-01650)
+
 ```bash
 uv tool install keep-skill --upgrade
 ```
@@ -27,6 +29,19 @@ Provider choice in one line:
 - Use `openai` for the direct OpenAI API.
 - Use `openrouter` for OpenRouter's hosted routing layer.
 - Use `openai` with `base_url` for local OpenAI-compatible servers such as `llama-server`, vLLM, or LM Studio.
+
+## Upgrading to 0.165.0
+
+If you already use Keep locally, save a [JSON backup](KEEP-DATA.md) in a new file before upgrading. Include system notes to preserve your prompts and tag definitions.
+
+```bash
+keep data export before-0.165.0.json --include-system
+keep daemon --stop
+```
+
+Upgrade every client that opens this store. The first local open migrates the database to schema 17. Keep 0.164.0 cannot open it afterward. The next command that needs a daemon starts one automatically.
+
+Run `keep --version` before using [undo](VERSIONING.md#deleting-and-reverting). With 0.165.0, `keep del ID` removes one edit and `keep del --permanent ID` removes the entire history. Older clients can erase history with a bare ID.
 
 ## Store a note
 

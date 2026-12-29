@@ -4,13 +4,14 @@ Creates a .mcpb file that tells Claude Desktop how to connect to
 a locally-installed keep MCP server.
 """
 
-import importlib.metadata
 import json
 import shutil
 import tempfile
 import zipfile
 from pathlib import Path
 from typing import Optional
+
+from ._version import __version__
 
 
 def _get_keep_path() -> str:
@@ -23,26 +24,11 @@ def _get_keep_path() -> str:
     return path
 
 
-def _get_version() -> str:
-    """Get keep-skill version from package metadata or pyproject.toml fallback."""
-    try:
-        return importlib.metadata.version("keep-skill")
-    except importlib.metadata.PackageNotFoundError:
-        pass
-    # Fallback: read from pyproject.toml next to this package
-    pyproject = Path(__file__).parent.parent / "pyproject.toml"
-    if pyproject.exists():
-        for line in pyproject.read_text().splitlines():
-            if line.strip().startswith("version"):
-                return line.split("=", 1)[1].strip().strip('"')
-    return "0.0.0"
-
-
 # Tool descriptions for the manifest (informational — the MCP server
 # reports its own tools at runtime, but listing them here lets Claude
 # Desktop show what's available before connecting).
 TOOLS = [
-    {"name": "keep_flow", "description": "Run a state-doc flow: search, put, get, tag, delete, move, stats — all operations."},
+    {"name": "keep_flow", "description": "Run a state-doc flow: search, put, get, tag, undo, delete, move, stats — all operations."},
     {"name": "keep_prompt", "description": "Render an agent prompt with context injected from memory."},
     {"name": "keep_help", "description": "Browse keep documentation."},
 ]
@@ -57,7 +43,7 @@ def generate_manifest(keep_path: Optional[str] = None) -> dict:
         "manifest_version": "0.3",
         "name": "keep",
         "display_name": "keep",
-        "version": _get_version(),
+        "version": __version__,
         "description": "Reflective Memory for AI",
         "long_description": (
             "Reflective memory with semantic search. "

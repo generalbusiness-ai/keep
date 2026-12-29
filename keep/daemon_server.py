@@ -26,7 +26,6 @@ import secrets
 import threading
 import uuid
 from datetime import date, datetime
-from importlib.metadata import version
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
@@ -40,6 +39,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+from ._version import __version__
 from .api import _MAX_EXPORT_CHANGES_LIMIT
 from . import markdown_export as _markdown_export
 from .const import DAEMON_PORT
@@ -440,15 +440,7 @@ class DaemonRequestHandler(BaseHTTPRequestHandler):
 
     # --- Handlers ---
 
-    _cached_version: str = ""
-
     def _daemon_status(self, *, include_item_count: bool) -> dict[str, Any]:
-        if not DaemonRequestHandler._cached_version:
-            try:
-                DaemonRequestHandler._cached_version = version("keep-skill")
-            except Exception:
-                DaemonRequestHandler._cached_version = "unknown"
-
         kp = self.keeper
         config = kp._config
 
@@ -478,7 +470,7 @@ class DaemonRequestHandler(BaseHTTPRequestHandler):
         data: dict[str, Any] = {
             "status": "ok",
             "pid": os.getpid(),
-            "version": DaemonRequestHandler._cached_version,
+            "version": __version__,
             "store": str(kp._store_path),
             "embedding": embedding,
             "summarization": summarization,

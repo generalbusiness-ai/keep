@@ -71,7 +71,7 @@ def main() -> None:
         print(f"  {relpath}: {old} -> {new}{suffix}")
 
     print(f"\nBumped {len(TARGETS)} files to {new}")
-    print(f"(keep/__init__.py reads from package metadata — no edit needed)")
+    print(f"(keep/_version.py reads the checkout or installed metadata automatically)")
 
     # Re-resolve the lock file so dependency versions stay current.
     print("\nRunning uv lock ...")

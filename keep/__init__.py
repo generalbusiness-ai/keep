@@ -26,6 +26,7 @@ if not os.environ.get("KEEP_VERBOSE"):
     os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
     os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
+from ._version import __version__
 from .api import Keeper, NOWDOC_ID
 from .backend import StoreBundle, NullPendingQueue
 from .protocol import (
@@ -38,12 +39,8 @@ from .protocol import (
 from .processors import DELEGATABLE_TASK_TYPES
 from .types import Item, filter_non_system_tags, SYSTEM_TAG_PREFIX, INTERNAL_TAGS
 
-try:
-    from importlib.metadata import version as _pkg_version
-    __version__ = _pkg_version("keep-skill")
-except Exception:
-    __version__ = "0.0.0"  # fallback for editable installs without metadata
 __all__ = [
+    "__version__",
     "Keeper",
     "Item",
     "NOWDOC_ID",
