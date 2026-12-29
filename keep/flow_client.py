@@ -50,7 +50,9 @@ _COMPAT_FIND = dedent(
         with:
           query: "{params.query}"
           tags: "{params.tags}"
+          tag_keys: "{params.tag_keys}"
           similar_to: "{params.similar_to}"
+          stored_only: "{params.stored_only}"
           limit: "{params.limit}"
           since: "{params.since}"
           until: "{params.until}"
@@ -244,6 +246,7 @@ def find_items(
     query: Optional[str] = None,
     *,
     tags: Optional[TagMap] = None,
+    tag_keys: Optional[list[str]] = None,
     similar_to: Optional[str] = None,
     stored_only: bool = False,
     limit: int = 10,
@@ -262,7 +265,7 @@ def find_items(
             params={
                 "prefix": None,
                 "tags": tags,
-                "tag_keys": None,
+                "tag_keys": tag_keys,
                 "since": since,
                 "until": until,
                 "order_by": "updated",
@@ -283,6 +286,7 @@ def find_items(
             params={
                 "query": query,
                 "tags": tags,
+                **({"tag_keys": tag_keys} if tag_keys else {}),
                 "similar_to": similar_to,
                 "stored_only": stored_only,
                 "limit": limit,

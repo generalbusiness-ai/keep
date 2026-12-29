@@ -1120,8 +1120,8 @@ class ChromaStore:
             raw_key_str = str(raw_key)
             key = raw_key_str.casefold()
             values = tag_values(tags, raw_key)
-            if not values:
-                continue
+            # An empty list is a key-presence predicate, so still require
+            # the key marker for a user tag with no requested value.
             if raw_key_str.startswith(SYSTEM_TAG_PREFIX):
                 for value in values:
                     conditions.append({raw_key_str: str(value)})

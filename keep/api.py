@@ -96,6 +96,7 @@ from .providers.embedding_cache import CachingEmbeddingProvider
 from .recovery import is_malformed_db_error
 from .document_store import DocumentStore, PartInfo, VersionInfo
 from .types import (
+    base_note_id, matches_tag_filter,
     Item, ItemContext, EdgeRef, TagMap,
     build_item_context, eval_when_predicate,
     casefold_tags, casefold_tags_for_index, filter_non_system_tags,
@@ -2263,13 +2264,6 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
     # to cover realistic "papers tagged topic=X" fan-outs without
     # producing an unwieldy Chroma where clause.
     _FIND_PART_JOIN_LIMIT = 200
-    # Hard ceiling on rows scanned when paginating the first-tag query
-    # for multi-tag conjunctions. Prevents pathological "first tag
-    # matches everything, second tag narrows it" queries from scanning
-    # the entire collection while still being large enough to find
-    # realistic matches that sit outside the _FIND_PART_JOIN_LIMIT
-    # recency window.
-    _FIND_PART_JOIN_SCAN_BUDGET = 10_000
 
     def _ids_matching_tags(
         self, doc_coll: str, casefolded_tags: dict, limit: int,
@@ -2283,54 +2277,19 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         ``find(query=X, tags={topic: Y})`` would silently stop
         surfacing parts of topic=Y papers.
 
-        For single-tag filters this is a direct ``query_by_tag_value``
-        call capped at ``limit``. For multi-tag filters it paginates
-        the first tag's rows and post-filters the rest in Python,
-        accumulating matches until either ``limit`` is reached or the
-        ``_FIND_PART_JOIN_SCAN_BUDGET`` is exhausted. The scan budget
-        prevents a broad first tag from producing false negatives
-        when the true match lies outside the first ``limit`` rows.
+        Use the same filter semantics and ordering as list, then bound the
+        size of the vector store's parent expansion.
         """
-        tag_pairs = list(iter_tag_pairs(casefolded_tags))
-        if not tag_pairs:
+        if not casefolded_tags:
             return set()
-
-        first_key, first_value = tag_pairs[0]
-        if len(tag_pairs) == 1:
-            docs = self._document_store.query_by_tag_value(
-                doc_coll, first_key, first_value, limit=limit,
-            )
-            return {doc.id for doc in docs}
-
-        # Multi-tag conjunction: paginate first tag and post-filter.
-        result: set[str] = set()
-        offset = 0
-        page_size = max(limit, 500)
-        while len(result) < limit and offset < self._FIND_PART_JOIN_SCAN_BUDGET:
-            docs = self._document_store.query_by_tag_value(
-                doc_coll, first_key, first_value,
-                limit=page_size, offset=offset,
-            )
-            if not docs:
-                break
-            for doc in docs:
-                all_match = True
-                for extra_key, extra_value in tag_pairs[1:]:
-                    if extra_value not in tag_values(doc.tags, extra_key):
-                        all_match = False
-                        break
-                if all_match:
-                    result.add(doc.id)
-                    if len(result) >= limit:
-                        break
-            offset += len(docs)
-            if len(docs) < page_size:
-                break  # source exhausted
-        return result
-    
-    # -------------------------------------------------------------------------
-    # Tag Validation
-    # -------------------------------------------------------------------------
+        keys = [k for k in casefolded_tags if not tag_values(casefolded_tags, k)]
+        # Use the same conjunction as list. Filter before the join cap so
+        # common tags don't hide a rare combination on older notes.
+        matches = self.list_items(
+            tags={k: v for k, v in casefolded_tags.items() if v} or None,
+            tag_keys=keys, limit=limit, include_hidden=True,
+        )
+        return {note.id for note in matches}
 
     def _validate_tag_map(
         self,
@@ -3985,6 +3944,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         query: Optional[str] = None,
         *,
         tags: Optional[TagMap] = None,
+        tag_keys: Optional[list[str]] = None,
         similar_to: Optional[str] = None,
         stored_only: bool = False,
         limit: int = 10,
@@ -4007,6 +3967,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         Args:
             query: Search query text
             tags: Optional tag filter — only return items matching all specified tags
+            tag_keys: Require each named tag, regardless of its value.
             similar_to: Find items similar to this note ID
             stored_only: In ``similar_to`` mode, use only the stored anchor
                 embedding. If the anchor is not indexed yet, skip the semantic
@@ -4071,8 +4032,8 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         tag_join_base_ids: list[str] = []
         # IDs from inverse-edge tag filters (e.g. cited_by=source_id)
         inverse_edge_ids: Optional[set[str]] = None
-        if tags:
-            casefolded_tags = casefold_tags(tags)
+        if tags or tag_keys:
+            casefolded_tags = casefold_tags(tags or {})
             for k in casefolded_tags:
                 if not k.startswith(SYSTEM_TAG_PREFIX):
                     validate_tag_key(k)
@@ -4099,6 +4060,12 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
                 else:
                     regular_tags[k] = v
 
+            # An empty value list is the internal presence predicate. Build it
+            # after normalization, which drops empty values on ordinary writes.
+            for key in tag_keys or ():
+                key = key.casefold()
+                validate_tag_key(key)
+                regular_tags.setdefault(key, [])
             casefolded_tags = regular_tags
             where = self._build_tag_where(casefolded_tags) if casefolded_tags else None
 
@@ -4139,6 +4106,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
                     if casefolded_tags or since or until:
                         items = self.list_items(
                             tags=casefolded_tags if casefolded_tags else None,
+                            tag_keys=tag_keys,
                             since=since,
                             until=until,
                             include_hidden=include_hidden,
@@ -4241,7 +4209,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             base_ids = [
                 item.tags.get(
                     "_base_id",
-                    item.id.split("@")[0] if "@" in item.id else item.id,
+                    base_note_id(item.id),
                 )
                 for item in items
             ]
@@ -4254,6 +4222,12 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
                     hydrated.append(item)
                     continue
                 head_item = _record_to_item(head, score=item.score)
+                # Vector metadata may lag an edit. Validate current-note hits
+                # against the canonical tags before pagination. Parts and old
+                # versions may match through tags of their own.
+                if (casefolded_tags and item.id == base_id
+                        and not matches_tag_filter(head_item.tags, casefolded_tags)):
+                    continue
                 merged_tags = dict(head_item.tags)
                 merged_tags.update(item.tags or {})
                 hydrated.append(Item(
@@ -4270,22 +4244,26 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         if scope_ids is not None:
             items = [i for i in items
                      if (i.tags.get("_base_id") or
-                         (i.id.split("@")[0] if "@" in i.id else i.id))
+                         (base_note_id(i.id)))
                      in scope_ids]
 
         # Filter by inverse-edge results (e.g. find -t cited_by=source)
         if inverse_edge_ids is not None:
             if not items:
                 # No semantic/FTS results — return inverse-edge targets directly
-                for tid in sorted(inverse_edge_ids)[:limit]:
+                for tid in sorted(inverse_edge_ids):
+                    if len(items) >= limit:
+                        break
+                    if scope_ids is not None and tid not in scope_ids:
+                        continue
                     doc = self._document_store.get(doc_coll, tid)
-                    if doc is not None:
+                    if doc is not None and matches_tag_filter(doc.tags, casefolded_tags or {}):
                         items.append(Item(id=doc.id, summary=doc.summary, tags=dict(doc.tags)))
             else:
                 base_ids = inverse_edge_ids
                 items = [i for i in items
                          if (i.tags.get("_base_id") or
-                             (i.id.split("@")[0] if "@" in i.id else i.id))
+                             (base_note_id(i.id)))
                          in base_ids]
 
         # Deep follow: prefer edge-following when edges exist in the store,
@@ -4306,7 +4284,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
                     if deep_query:
                         # Only consider the top display window as "already present"
                         _ENTITY_WINDOW = 10
-                        top_ids = {(i.id.split("@")[0] if "@" in i.id else i.id)
+                        top_ids = {(base_note_id(i.id))
                                    for i in items[:_ENTITY_WINDOW]}
                         entity_hits = self._document_store.find_edge_targets(
                             doc_coll, deep_query)
@@ -4342,7 +4320,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
                     _DEEP_EXCLUDE = 3
                     exclude = set()
                     for i in items[:_DEEP_EXCLUDE]:
-                        pid = i.id.split("@")[0] if "@" in i.id else i.id
+                        pid = base_note_id(i.id)
                         if pid not in injected_entity_ids:
                             exclude.add(pid)
                     deep_groups = self._deep_edge_follow(
@@ -4356,7 +4334,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
                     # primary list so they appear as result items and
                     # pass the final_ids filter in the remapping step.
                     if deep_groups:
-                        item_ids = {(i.id.split("@")[0] if "@" in i.id else i.id)
+                        item_ids = {(base_note_id(i.id))
                                     for i in items}
                         for gk in deep_groups:
                             if gk not in item_ids:
@@ -4404,7 +4382,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             deep_groups = {
                 pid: [i for i in g
                       if (i.tags.get("_base_id") or
-                          (i.id.split("@")[0] if "@" in i.id else i.id))
+                          (base_note_id(i.id)))
                       in scope_ids]
                 for pid, g in deep_groups.items()
             }
@@ -4418,7 +4396,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         seen_parents: dict[str, int] = {}  # parent_id -> index in uplifted
         for item in items:
             if is_part_id(item.id):
-                parent_id = item.tags.get("_base_id", item.id.split("@")[0])
+                parent_id = item.tags.get("_base_id", base_note_id(item.id))
                 part_num = item.tags.get("_part_num")
                 # FTS-originated items lack tags — parse part_num from ID
                 if not part_num:
@@ -4447,7 +4425,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
                     seen_parents[parent_id] = len(uplifted) - 1
                 else:
                     uplifted.append(item)  # Parent gone — keep raw part
-            elif "@v" in item.id:
+            elif base_note_id(item.id) != item.id and "@v" in item.id:
                 # Version hit — uplift to parent, preserving hit version
                 parent_id = item.id.rsplit("@v", 1)[0]
                 version_str = item.id.rsplit("@v", 1)[1]
@@ -4516,7 +4494,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
                 final_ids.add(i.id)
                 # Include parent ID so version hits match deep group keys
                 if "@" in i.id:
-                    final_ids.add(i.id.split("@")[0])
+                    final_ids.add(base_note_id(i.id))
             # Ensure injected entities pass the filter even if they're
             # beyond the limit window (they were appended, not ranked)
             final_ids.update(injected_entity_ids & deep_groups.keys())
@@ -4524,13 +4502,13 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             remap_keys: dict[str, set[str]] = {}
             for source_id, group in deep_groups.items():
                 # Uplift the group key (source primary) to parent
-                key_parent = source_id.split("@")[0] if "@" in source_id else source_id
+                key_parent = base_note_id(source_id)
                 is_entity_group = key_parent in injected_entity_ids
                 bucket = remapped.setdefault(key_parent, [])
                 seen_keys = remap_keys.setdefault(key_parent, set())
                 # Uplift each deep item to its parent too
                 for item in group:
-                    deep_parent_id = item.id.split("@")[0] if "@" in item.id else item.id
+                    deep_parent_id = base_note_id(item.id)
                     # Skip if this deep item IS a final primary result —
                     # UNLESS this is an entity group where overlap is
                     # intentional (deep_primary_cap handles dedup at render)
@@ -4576,7 +4554,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         # deep groups can be rendered.  Replace the lowest-scored
         # non-entity item to stay within the limit.
         if deep_groups and injected_entity_ids:
-            final_base_ids = {(i.id.split("@")[0] if "@" in i.id else i.id)
+            final_base_ids = {(base_note_id(i.id))
                               for i in final}
             for eid in injected_entity_ids:
                 if eid in deep_groups and eid not in final_base_ids:
@@ -4595,7 +4573,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
                         worst_idx = None
                         worst_score = float('inf')
                         for idx, fi in enumerate(final):
-                            fi_base = fi.id.split("@")[0] if "@" in fi.id else fi.id
+                            fi_base = base_note_id(fi.id)
                             if fi_base not in deep_groups and fi.id not in deep_groups:
                                 if (fi.score or 0) < worst_score:
                                     worst_score = fi.score or 0
@@ -4611,13 +4589,13 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             # One batched fetch for all result IDs plus the base IDs of
             # part/version results ("id@...") — not one SELECT per item.
             ids = [item.id for item in items_to_enrich]
-            base_ids = [item.id.split("@")[0] for item in items_to_enrich if "@" in item.id]
+            base_ids = [base_note_id(item.id) for item in items_to_enrich if "@" in item.id]
             docs = self._document_store.get_many(doc_coll, ids + base_ids)
             enriched = []
             for item in items_to_enrich:
                 doc = docs.get(item.id)
                 if not doc and "@" in item.id:
-                    doc = docs.get(item.id.split("@")[0])
+                    doc = docs.get(base_note_id(item.id))
                 if doc:
                     enriched_item = _record_to_item(doc, score=item.score)
                     tags = enriched_item.tags
@@ -4664,7 +4642,9 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         query: Optional[str] = None,
         *,
         tags: Optional[TagMap] = None,
+        tag_keys: Optional[list[str]] = None,
         similar_to: Optional[str] = None,
+        stored_only: bool = False,
         limit: int = 10,
         since: Optional[str] = None,
         until: Optional[str] = None,
@@ -4690,7 +4670,9 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             self,
             query,
             tags=tags,
+            tag_keys=tag_keys,
             similar_to=similar_to,
+            stored_only=stored_only,
             limit=limit,
             since=since,
             until=until,
@@ -6252,7 +6234,8 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             List of Items, most recent first.
         """
         doc_coll = self._resolve_doc_collection()
-        chroma_coll = self._resolve_chroma_collection()
+        if limit <= 0:
+            return []
 
         # Casefold tag filters to match casefolded storage
         if tags:
@@ -6264,13 +6247,21 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             for k in tag_keys:
                 validate_tag_key(k)
 
-        # ------------------------------------------------------------------
-        # Paginated fetch-and-filter: fetches pages of results, applies
-        # post-filters, and accumulates until we have `limit` results or
-        # the data source is exhausted.
-        # ------------------------------------------------------------------
+        filtered = getattr(self._document_store, "list_filtered", None)
+        if (tags or tag_keys) and callable(filtered) and not include_history:
+            predicates = {key: [] for key in tag_keys or ()}
+            predicates.update(tags or {})
+            rows = filtered(
+                doc_coll, tags=predicates, prefix=prefix,
+                since_date=_parse_date_param(since) if since else None,
+                until_date=_parse_date_param(until) if until else None,
+                order_by=order_by, include_hidden=include_hidden, limit=limit,
+            )
+            return [_record_to_item(row) for row in rows]
+
+        # Backends without the combined query page until enough matching
+        # notes have been collected. Never truncate before post-filtering.
         page_size = min(limit * 3, 200)
-        max_rows = max(limit * 20, 200)
         offset = 0
         items: list[Item] = []
 
@@ -6350,8 +6341,9 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             # --------------------------------------------------------------
 
             # Prefix filter (if primary query wasn't prefix-based)
-            if prefix is not None and tags:
-                batch = [i for i in batch if i.id.startswith(prefix)]
+            if prefix is not None and (tags or tag_keys):
+                pattern = prefix if "*" in prefix or "?" in prefix else prefix + "*"
+                batch = [i for i in batch if fnmatch(i.id, pattern)]
 
             # Tag-key filter (if primary query was something else)
             if tag_keys and tags:
@@ -6359,7 +6351,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
                     batch = [i for i in batch if k in i.tags]
 
             # Date filter (skip if already applied in SQL via tag_keys path)
-            if (since is not None or until is not None) and not tag_keys:
+            if (since is not None or until is not None) and (tags or not tag_keys):
                 batch = _filter_by_date(batch, since=since, until=until)
 
             # Hidden filter (prefix queries always include hidden)
@@ -6370,7 +6362,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             offset += raw_count
 
             # Enough results, or data source exhausted?
-            if len(items) >= limit or raw_count < page_size or offset >= max_rows:
+            if len(items) >= limit or raw_count < page_size:
                 break
 
         return items[:limit]
@@ -6770,12 +6762,6 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             if rec and rec.summary:
                 missing_records[doc_id] = rec
 
-        def _vector_base_id(chroma_id: str) -> str:
-            for marker in ("@v", "@V", "@p", "@P"):
-                if marker in chroma_id:
-                    return chroma_id.rsplit(marker, 1)[0]
-            return chroma_id
-
         # Indexed system-note rows are stale by definition and should be
         # removed during reconcile. For non-system notes, skip versioned and
         # part IDs here because they are tracked with their base document.
@@ -6783,11 +6769,11 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         doc_id_set = set(indexed_doc_ids)
         stale_system_ids = {
             cid for cid in chroma_ids
-            if is_system_id(_vector_base_id(cid))
+            if is_system_id(base_note_id(cid))
         }
         orphaned_in_chroma = {
             cid for cid in chroma_ids
-            if cid not in doc_id_set and "@v" not in cid and "@p" not in cid
+            if cid not in doc_id_set and base_note_id(cid) == cid
         }
         orphaned_in_chroma.update(stale_system_ids)
 

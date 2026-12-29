@@ -111,6 +111,7 @@ class Find:
                 deep=deep,
                 deep_follow_depth=deep_follow_depth,
                 scope=scope,
+                **({"tag_keys": tag_keys} if tag_keys else {}),
             )
         else:
             list_kwargs: dict[str, Any] = {

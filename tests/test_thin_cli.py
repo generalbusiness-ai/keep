@@ -290,7 +290,7 @@ def test_data_import_markdown_shows_progress_for_multiple_files(tmp_path, capsys
         (1, 2, "nested/two.md"),
         (2, 2, "one.md"),
     ]
-    assert "Imported 2 documents" in captured.err
+    assert "Imported 2 notes" in captured.err
 
 
 def test_render_context_with_version():

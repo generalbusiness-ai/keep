@@ -24,6 +24,7 @@ _PROMPT_INCLUDE_RE = re.compile(r"\{\{include:([a-zA-Z0-9][a-zA-Z0-9/_-]*)\}\}")
 _PROMPT_INCLUDE_MAX_DEPTH = 3
 from .tracing import get_tracer
 from .types import (
+    base_note_id,
     Item,
     ItemContext,
     SimilarRef,
@@ -694,7 +695,7 @@ class ContextResolutionMixin:
         filtered: list[Item] = []
         for item in items:
             # Get base ID from tags or parse from ID
-            base_id = item.tags.get("_base_id", item.id.split("@v")[0] if "@v" in item.id else item.id)
+            base_id = item.tags.get("_base_id", base_note_id(item.id))
 
             # Skip versions of source document and hidden system notes
             if base_id == source_base_id or base_id.startswith("."):
@@ -1019,7 +1020,7 @@ class ContextResolutionMixin:
         seen_parents: set[str] = set()
         for item in matches:
             if is_part_id(item.id):
-                parent_id = item.tags.get("_base_id", item.id.split("@")[0])
+                parent_id = item.tags.get("_base_id", base_note_id(item.id))
                 if parent_id in direct_ids or parent_id in seen_parents:
                     continue
                 seen_parents.add(parent_id)

@@ -65,6 +65,7 @@ from .logging_config import configure_quiet_mode, enable_debug_mode
 from .provider_identity import provider_model_name
 from .projections import plan_find_context_render, render_find_context_plan
 from .types import (
+    base_note_id,
     SYSTEM_TAG_PREFIX,
     EdgeRef,
     Item,
@@ -707,7 +708,7 @@ def _format_items(items: list[Item], as_json: bool = False, keeper=None, show_ta
         seen_deep: set[str] = set()
         for item in items:
             d = _item_dict(item)
-            parent_id = item.id.split("@")[0] if "@" in item.id else item.id
+            parent_id = base_note_id(item.id)
             group = deep_groups.get(parent_id, []) or deep_groups.get(item.id, [])
             unseen = [di for di in group if di.id not in seen_deep]
             if unseen:
@@ -751,7 +752,7 @@ def _format_items(items: list[Item], as_json: bool = False, keeper=None, show_ta
         seen_deep: set[str] = set()
         for item in items:
             lines.append(_format_summary_line(item, id_width, show_tags=show_tags))
-            parent_id = item.id.split("@")[0] if "@" in item.id else item.id
+            parent_id = base_note_id(item.id)
             for deep_item in deep_groups.get(parent_id, []) or deep_groups.get(item.id, []):
                 if deep_item.id in seen_deep:
                     continue

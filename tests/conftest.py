@@ -143,8 +143,6 @@ class MockChromaStore:
         for raw_key in tags:
             key = str(raw_key)
             values = tag_values(tags, raw_key)
-            if not values:
-                continue
             if key.startswith(SYSTEM_TAG_PREFIX):
                 for value in values:
                     conditions.append({key: str(value)})
@@ -790,7 +788,7 @@ class MockDocumentStore:
                 return True
             for key in filt:
                 wanted = set(tag_values(filt, key))
-                if wanted and not wanted.issubset(set(tag_values(item_tags, key))):
+                if key not in item_tags or not wanted.issubset(set(tag_values(item_tags, key))):
                     return False
             return True
 

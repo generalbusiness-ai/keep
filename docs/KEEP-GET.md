@@ -22,7 +22,7 @@ keep get "ID@V{-1}"                   # Same as -V -1
 | `-S`, `--similar` | List similar notes (default 10) |
 | `-M`, `--meta` | List meta notes |
 | `-P`, `--parts` | Expand all parts in frontmatter (from `analyze`) |
-| `-t`, `--tag KEY=VALUE` | Require tag (error if note doesn't match) |
+| `-t`, `--tag KEY[=VALUE]` | Require a tag or a value on the requested note |
 | `-n`, `--limit N` | Max items for --history, --similar, --meta (default 10) |
 
 ## Default output
@@ -50,9 +50,12 @@ Document summary here...
 ## Multiple IDs
 
 ```bash
-keep get doc:1 doc:2 doc:3            # Items separated by ---
+keep get doc:1 doc:2 doc:3            # Notes separated by ---
+keep --json get doc:1 doc:2           # One JSON array in argument order
 keep --ids list -l 5 | xargs keep get # Pipe from list
 ```
+
+With one ID, JSON output is a single object. With several IDs, the array contains the notes found that match all filters. Missing and unmatched IDs are reported on stderr. The command exits with an error if no notes matched.
 
 ## Parts
 
@@ -83,8 +86,12 @@ The `--history` and `--parts` flags expand the `prev:` and `parts:` sections of 
 ## Tag filtering
 
 ```bash
-keep get ID -t project=myapp          # Error if item doesn't have this tag
+keep get ID -t project                # Any project
+keep get ID -t project=myapp          # Require a particular project
+keep get ID -t topic=a -t topic=b     # Both values must be present
 ```
+
+`get` compares each value without regard to case. It checks the requested note before returning JSON, history, parts, metadata, or similar notes.
 
 ## See Also
 

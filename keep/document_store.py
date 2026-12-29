@@ -3003,6 +3003,19 @@ class DocumentStore:
 
         return [row["id"] for row in cursor]
 
+    @staticmethod
+    def _list_order(order_by: str) -> tuple[str, str]:
+        allowed_order = {
+            "updated": ("updated_at", "DESC"),
+            "accessed": ("accessed_at", "DESC"),
+            "created": ("created_at", "DESC"),
+            "id": ("id", "ASC"),
+        }
+        entry = allowed_order.get(order_by)
+        if entry is None:
+            raise ValueError(f"Invalid order_by: {order_by!r} (expected 'updated', 'accessed', 'created', or 'id')")
+        return entry
+
     def list_recent(
         self,
         collection: str,
@@ -3021,16 +3034,7 @@ class DocumentStore:
         Returns:
             List of DocumentRecords, most recent first
         """
-        allowed_order = {
-            "updated": ("updated_at", "DESC"),
-            "accessed": ("accessed_at", "DESC"),
-            "created": ("created_at", "DESC"),
-            "id": ("id", "ASC"),
-        }
-        entry = allowed_order.get(order_by)
-        if entry is None:
-            raise ValueError(f"Invalid order_by: {order_by!r} (expected 'updated', 'accessed', 'created', or 'id')")
-        order_col, order_dir = entry
+        order_col, order_dir = self._list_order(order_by)
         cursor = self._execute(f"""
             SELECT id, collection, summary, tags_json, created_at, updated_at, content_hash, accessed_at
             FROM documents
@@ -3066,16 +3070,7 @@ class DocumentStore:
         have '_version' tag set to their offset (1=previous, 2=two ago...).
         Current versions have no '_version' tag (equivalent to offset 0).
         """
-        allowed_order = {
-            "updated": ("updated_at", "DESC"),
-            "accessed": ("accessed_at", "DESC"),
-            "created": ("created_at", "DESC"),
-            "id": ("id", "ASC"),
-        }
-        entry = allowed_order.get(order_by)
-        if entry is None:
-            raise ValueError(f"Invalid order_by: {order_by!r} (expected 'updated', 'accessed', 'created', or 'id')")
-        order_col, order_dir = entry
+        order_col, order_dir = self._list_order(order_by)
 
         cursor = self._execute(f"""
             SELECT id, summary, tags_json, {order_col} as sort_ts,
@@ -3244,12 +3239,62 @@ class DocumentStore:
             return None
         return " OR ".join(f'"{t}"' for t in safe)
 
+    @staticmethod
+    def _tag_condition(alias: str, tags: dict[str, Any]) -> tuple[str, list[Any]]:
+        """One conjunction for lists and both scoped and global FTS.
+
+        A key with no requested values asks for presence. Each requested
+        value must occur, whether stored as a scalar or in an array.
+        """
+        clauses = []
+        params: list[Any] = []
+        for key in tags:
+            values = tag_values(tags, key)
+            path = f"$.{key}"
+            if not values:
+                clauses.append(f"json_extract({alias}.tags_json, ?) IS NOT NULL")
+                params.append(path)
+            for value in values:
+                clauses.append(
+                    f"EXISTS (SELECT 1 FROM json_each({alias}.tags_json, ?) jv "
+                    "WHERE CAST(jv.value AS TEXT) = ?)"
+                )
+                params.extend((path, value))
+        return " AND ".join(clauses) or "1", params
+
+    def list_filtered(
+        self, collection: str, *, tags: dict[str, Any], prefix: str | None,
+        since_date: str | None, until_date: str | None, order_by: str,
+        include_hidden: bool, limit: int,
+    ) -> list[DocumentRecord]:
+        """Apply every filter before sorting and limiting the result."""
+        column, direction = self._list_order(order_by)
+        tag_sql, tag_params = self._tag_condition("d", tags)
+        sql = f"SELECT d.* FROM documents d WHERE d.collection = ? AND {tag_sql}"
+        params = [collection, *tag_params]
+        if prefix is not None:
+            pattern = prefix if "*" in prefix or "?" in prefix else prefix + "*"
+            pattern = pattern.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            sql += " AND d.id LIKE ? ESCAPE '\\'"
+            params.append(pattern.replace("*", "%").replace("?", "_"))
+        elif not include_hidden:
+            sql += " AND d.id NOT LIKE '.%'"
+        if since_date:
+            sql += " AND d.updated_at >= ?"
+            params.append(since_date)
+        if until_date:
+            sql += " AND d.updated_at < ?"
+            params.append(until_date)
+        sql += f" ORDER BY d.{column} {direction}, d.id LIMIT ?"
+        params.append(limit)
+        return [self._document_record(row) for row in self._execute(sql, tuple(params))]
+
     def query_fts(
         self,
         collection: str,
         query: str,
         limit: int = 10,
-        tags: Optional[dict[str, str]] = None,
+        tags: Optional[dict[str, Any]] = None,
         part_tag_join_base_ids: Optional[list[str]] = None,
     ) -> list[tuple[str, str, float]]:
         """Full-text search using FTS5 indexes (documents + parts).
@@ -3303,14 +3348,9 @@ class DocumentStore:
             """
             doc_params: list[Any] = [fts_query, collection]
             if tags:
-                for k in tags:
-                    for v in tag_values(tags, k):
-                        doc_sql += (
-                            " AND EXISTS ("
-                            "SELECT 1 FROM json_each(d.tags_json, ?) jv "
-                            "WHERE CAST(jv.value AS TEXT) = ?)"
-                        )
-                        doc_params.extend([f"$.{k}", v])
+                clause, values = self._tag_condition("d", tags)
+                doc_sql += f" AND {clause}"
+                doc_params.extend(values)
             doc_sql += " ORDER BY f.rank LIMIT ?"
             doc_params.append(limit)
             doc_rows = self._fetchall(doc_sql, tuple(doc_params))
@@ -3325,36 +3365,14 @@ class DocumentStore:
             """
             part_params: list[Any] = [fts_query, collection]
             if tags:
-                # Build the per-tag EXISTS clauses for the part's own tags.
-                tag_clauses: list[str] = []
-                tag_params: list[Any] = []
-                for k in tags:
-                    for v in tag_values(tags, k):
-                        tag_clauses.append(
-                            "EXISTS ("
-                            "SELECT 1 FROM json_each(p.tags_json, ?) jv "
-                            "WHERE CAST(jv.value AS TEXT) = ?)"
-                        )
-                        tag_params.extend([f"$.{k}", v])
-                own_match = " AND ".join(tag_clauses) if tag_clauses else ""
-                if part_tag_join_base_ids and own_match:
-                    # Part is accepted if its own tags match all filters
-                    # OR its _base_id (p.id) is in the precomputed set of
-                    # parents whose own tags match. See analyze.py for why
-                    # parts don't inherit parent tags.
-                    placeholders = ",".join("?" * len(part_tag_join_base_ids))
-                    part_sql += (
-                        f" AND (({own_match}) OR p.id IN ({placeholders}))"
-                    )
-                    part_params.extend(tag_params)
-                    part_params.extend(part_tag_join_base_ids)
-                elif part_tag_join_base_ids:
-                    placeholders = ",".join("?" * len(part_tag_join_base_ids))
-                    part_sql += f" AND p.id IN ({placeholders})"
-                    part_params.extend(part_tag_join_base_ids)
-                elif own_match:
-                    part_sql += f" AND {own_match}"
-                    part_params.extend(tag_params)
+                clause, values = self._tag_condition("p", tags)
+                if part_tag_join_base_ids:
+                    # A part may match through its own tags or its parent.
+                    join_ph = ",".join("?" * len(part_tag_join_base_ids))
+                    clause = f"(({clause}) OR p.id IN ({join_ph}))"
+                    values.extend(part_tag_join_base_ids)
+                part_sql += f" AND {clause}"
+                part_params.extend(values)
             part_sql += " ORDER BY f.rank LIMIT ?"
             part_params.append(limit)
             part_rows = self._fetchall(part_sql, tuple(part_params))
@@ -3369,14 +3387,9 @@ class DocumentStore:
             """
             ver_params: list[Any] = [fts_query, collection]
             if tags:
-                for k in tags:
-                    for v in tag_values(tags, k):
-                        ver_sql += (
-                            " AND EXISTS ("
-                            "SELECT 1 FROM json_each(v.tags_json, ?) jv "
-                            "WHERE CAST(jv.value AS TEXT) = ?)"
-                        )
-                        ver_params.extend([f"$.{k}", v])
+                clause, values = self._tag_condition("v", tags)
+                ver_sql += f" AND {clause}"
+                ver_params.extend(values)
             ver_sql += " ORDER BY f.rank LIMIT ?"
             ver_params.append(limit)
             ver_rows = self._fetchall(ver_sql, tuple(ver_params))
@@ -3396,7 +3409,7 @@ class DocumentStore:
         query: str,
         ids: list[str],
         limit: int = 10,
-        tags: Optional[dict[str, str]] = None,
+        tags: Optional[dict[str, Any]] = None,
         part_tag_join_base_ids: Optional[list[str]] = None,
     ) -> list[tuple[str, str, float]]:
         """Full-text search scoped to a whitelist of base document IDs.
@@ -3440,14 +3453,9 @@ class DocumentStore:
             """
             doc_params: list[Any] = [fts_query, collection, *ids]
             if tags:
-                for k in tags:
-                    for v in tag_values(tags, k):
-                        doc_sql += (
-                            " AND EXISTS ("
-                            "SELECT 1 FROM json_each(d.tags_json, ?) jv "
-                            "WHERE CAST(jv.value AS TEXT) = ?)"
-                        )
-                        doc_params.extend([f"$.{k}", v])
+                clause, values = self._tag_condition("d", tags)
+                doc_sql += f" AND {clause}"
+                doc_params.extend(values)
             doc_sql += " ORDER BY f.rank LIMIT ?"
             doc_params.append(limit)
             doc_rows = self._fetchall(doc_sql, tuple(doc_params))
@@ -3463,31 +3471,14 @@ class DocumentStore:
             """
             part_params: list[Any] = [fts_query, collection, *ids]
             if tags:
-                tag_clauses: list[str] = []
-                tag_params: list[Any] = []
-                for k in tags:
-                    for v in tag_values(tags, k):
-                        tag_clauses.append(
-                            "EXISTS ("
-                            "SELECT 1 FROM json_each(p.tags_json, ?) jv "
-                            "WHERE CAST(jv.value AS TEXT) = ?)"
-                        )
-                        tag_params.extend([f"$.{k}", v])
-                own_match = " AND ".join(tag_clauses) if tag_clauses else ""
-                if part_tag_join_base_ids and own_match:
+                clause, values = self._tag_condition("p", tags)
+                if part_tag_join_base_ids:
+                    # A part may match through its own tags or its parent.
                     join_ph = ",".join("?" * len(part_tag_join_base_ids))
-                    part_sql += (
-                        f" AND (({own_match}) OR p.id IN ({join_ph}))"
-                    )
-                    part_params.extend(tag_params)
-                    part_params.extend(part_tag_join_base_ids)
-                elif part_tag_join_base_ids:
-                    join_ph = ",".join("?" * len(part_tag_join_base_ids))
-                    part_sql += f" AND p.id IN ({join_ph})"
-                    part_params.extend(part_tag_join_base_ids)
-                elif own_match:
-                    part_sql += f" AND {own_match}"
-                    part_params.extend(tag_params)
+                    clause = f"(({clause}) OR p.id IN ({join_ph}))"
+                    values.extend(part_tag_join_base_ids)
+                part_sql += f" AND {clause}"
+                part_params.extend(values)
             part_sql += " ORDER BY f.rank LIMIT ?"
             part_params.append(limit)
             part_rows = self._fetchall(part_sql, tuple(part_params))
@@ -3503,14 +3494,9 @@ class DocumentStore:
             """
             ver_params: list[Any] = [fts_query, collection, *ids]
             if tags:
-                for k in tags:
-                    for v in tag_values(tags, k):
-                        ver_sql += (
-                            " AND EXISTS ("
-                            "SELECT 1 FROM json_each(v.tags_json, ?) jv "
-                            "WHERE CAST(jv.value AS TEXT) = ?)"
-                        )
-                        ver_params.extend([f"$.{k}", v])
+                clause, values = self._tag_condition("v", tags)
+                ver_sql += f" AND {clause}"
+                ver_params.extend(values)
             ver_sql += " ORDER BY f.rank LIMIT ?"
             ver_params.append(limit)
             ver_rows = self._fetchall(ver_sql, tuple(ver_params))

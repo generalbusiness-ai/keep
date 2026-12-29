@@ -12,7 +12,9 @@ Some tags are **singular** — new values replace old ones instead of accumulati
 ```bash
 keep put "note" -t project=myapp -t topic=auth    # On create
 keep now "working on auth" -t project=myapp        # On now update
-keep tag ID --tag key=value                 # Add/update tag on existing item
+keep tag ID --tag key=value                 # Add or update a tag on a note
+keep tag ID -t topic=a -t topic=b            # Add two values
+keep tag ID -R topic=a -R topic=b            # Remove those values
 keep tag ID --remove key                    # Remove a tag
 keep tag ID1 ID2 --tag status=done          # Tag multiple items
 ```

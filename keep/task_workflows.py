@@ -130,6 +130,7 @@ class _KeeperActionContext:
         query: str | None = None,
         *,
         tags: dict[str, Any] | None = None,
+        tag_keys: list[str] | None = None,
         similar_to: str | None = None,
         stored_only: bool = False,
         limit: int = 10,
@@ -146,6 +147,7 @@ class _KeeperActionContext:
             stored_only=stored_only, since=since, until=until, include_self=include_self,
             include_hidden=include_hidden, deep=deep, deep_follow_depth=deep_follow_depth,
             scope=scope,
+            **({"tag_keys": tag_keys} if tag_keys else {}),
         )
 
     def list_items(
@@ -153,6 +155,7 @@ class _KeeperActionContext:
         *,
         prefix: str | None = None,
         tags: dict[str, Any] | None = None,
+        tag_keys: list[str] | None = None,
         since: str | None = None,
         until: str | None = None,
         order_by: str = "updated",
@@ -162,6 +165,7 @@ class _KeeperActionContext:
         return self._keeper.list_items(
             prefix=prefix, tags=tags, since=since, until=until,
             order_by=order_by, include_hidden=include_hidden, limit=limit,
+            **({"tag_keys": tag_keys} if tag_keys else {}),
         )
 
     def list_parts(self, id: str) -> list[Any]:

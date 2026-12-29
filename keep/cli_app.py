@@ -29,7 +29,10 @@ import typer
 
 from keep.help import get_help_topic
 from keep.mcp import main as mcp_main
-from keep.types import INTERNAL_TAGS, file_uri_to_path, local_date, note_display_name
+from keep.types import (
+    INTERNAL_TAGS, TagMap, base_note_id, file_uri_to_path, local_date,
+    matches_tag_filter, note_display_name,
+)
 from keep.utils import _extract_markdown_frontmatter
 from keep.validate import state_doc_diagram
 
@@ -810,6 +813,7 @@ def _remote_request(method: str, path: str, body: dict | None = None) -> tuple[i
             items = keeper.find(
                 params.get("query"),
                 tags=params.get("tags"),
+                **({"tag_keys": params["tag_keys"]} if params.get("tag_keys") else {}),
                 similar_to=params.get("similar_to"),
                 limit=int(params.get("limit") or 10),
                 since=params.get("since"),
@@ -817,6 +821,8 @@ def _remote_request(method: str, path: str, body: dict | None = None) -> tuple[i
                 include_self=bool(params.get("include_self")),
                 include_hidden=bool(params.get("include_hidden")),
                 deep=bool(params.get("deep")),
+                **({"deep_follow_depth": int(params["deep_follow_depth"])}
+                   if params.get("deep_follow_depth") is not None else {}),
                 scope=params.get("scope"),
             )
         except Exception as exc:
@@ -1059,17 +1065,44 @@ def _truncate(text: str, max_len: int) -> str:
     return text
 
 
-def _parse_tag_args(raw: list[str] | None) -> tuple[dict[str, str], list[str]]:
-    """Parse --tag args into (key=value dict, key-only list)."""
-    tag_dict: dict[str, str] = {}
-    tag_keys: list[str] = []
-    for t in (raw or []):
-        if "=" in t:
-            k, v = t.split("=", 1)
-            tag_dict[k] = v
+def _parse_tag_args(raw: list[str] | None) -> tuple[TagMap, list[str]]:
+    """Keep all distinct values in input order, including repeated keys."""
+    values: dict[str, list[str]] = {}
+    keys: list[str] = []
+    for arg in raw or []:
+        name, sep, value = arg.partition("=")
+        key = name.casefold()
+        if sep:
+            bucket = values.setdefault(key, [])
+            if value not in bucket:
+                bucket.append(value)
+        elif key not in keys:
+            keys.append(key)
+    return {k: vs[0] if len(vs) == 1 else vs for k, vs in values.items()}, keys
+
+
+def _write_tag_args(raw: list[str] | None) -> TagMap:
+    """A bare tag is a search filter, never a successful write."""
+    tags, keys = _parse_tag_args(raw)
+    if keys:
+        key = keys[0]
+        hint = f"Invalid tag format: {key!r}."
+        if ":" in key:
+            hint += f" Did you mean: {key.replace(':', '=', 1)}?"
         else:
-            tag_keys.append(t)
-    return tag_dict, tag_keys
+            hint += " Use key=value"
+        typer.echo(hint, err=True)
+        raise typer.Exit(1)
+    return tags
+
+
+def _matches_get_tags(tags: dict, raw: list[str]) -> bool:
+    """Preserve get's case-insensitive comparisons for each list member."""
+    required, keys = _parse_tag_args(raw)
+    actual = {key.casefold(): value for key, value in tags.items()}
+    for key in keys:
+        required.setdefault(key, [])
+    return matches_tag_filter(actual, required, ignore_case=True)
 
 
 def _date(tags: dict) -> str:
@@ -1098,7 +1131,12 @@ def _required_flow_binding(resp: dict, key: str) -> dict:
 
 def _flow_items(resp: dict) -> list[dict]:
     """Extract item list from a flow response (data.results.results)."""
-    return resp.get("data", {}).get("results", {}).get("results", [])
+    binding = _required_flow_binding(resp, "results")
+    rows = binding.get("results")
+    if not isinstance(rows, list):
+        typer.echo("Error: missing search results", err=True)
+        raise typer.Exit(1)
+    return rows
 
 
 def _display_tags(tags: dict) -> dict:
@@ -1275,7 +1313,7 @@ def _render_find(data: dict, port: int = 0) -> str:
         lines.append(_render_item_line(item, w, id_width))
         # Deep group items
         item_id = item.get("id", "")
-        base_id = item_id.split("@")[0] if "@" in item_id else item_id
+        base_id = base_note_id(item_id)
         group = deep_groups.get(base_id, deep_groups.get(item_id, []))
         for deep in group:
             deep_line = _render_item_line(deep, w - 2)
@@ -1407,7 +1445,9 @@ def get(
             errors += 1
         else:
             outputs.append(result)
-    if outputs:
+    if len(id) > 1 and _is_json(json_output):
+        typer.echo(json.dumps([json.loads(result) for result in outputs], indent=2))
+    elif outputs:
         sep = "\n" if _is_ids() else "\n---\n" if len(outputs) > 1 else ""
         typer.echo(sep.join(outputs))
     if errors and not outputs:
@@ -1435,14 +1475,15 @@ def _get_one_item(
             return json.dumps(data, indent=2)
         return _render_context(data)
 
-    # --similar: flat list via search endpoint
-    if similar:
-        data = _post(port, "/v1/search", {
-            "similar_to": item_id, "limit": limit,
-        })
+    def render_similar() -> str:
+        data = _post(port, "/v1/search", {"similar_to": item_id, "limit": limit})
         if _is_json(json_output):
             return json.dumps(data, indent=2)
         return _render_find(data, port)
+
+    # With a filter, check the requested note before fetching its neighbors.
+    if similar and not tag:
+        return render_similar()
 
     # Section-specific context modes
     _SECTION_QS = {
@@ -1466,6 +1507,11 @@ def _get_one_item(
     if status != 200:
         typer.echo(f"Error: {_daemon_error_message(data)}", err=True)
         return None
+    if tag and not _matches_get_tags(data.get("item", {}).get("tags", {}), tag):
+        typer.echo(f"Tag filter not matched: {item_id}", err=True)
+        return None
+    if similar:
+        return render_similar()
     if _is_json(json_output):
         return json.dumps(data, indent=2)
 
@@ -1499,24 +1545,8 @@ def _get_one_item(
             lines.append("  No previous versions.")
         return "\n".join(lines)
 
-    # --tag: post-filter
-    if tag:
-        item_tags = data.get("item", {}).get("tags", {})
-        for t in tag:
-            if "=" in t:
-                k, v = t.split("=", 1)
-                if str(item_tags.get(k, "")).lower() != v.lower():
-                    typer.echo(f"Tag filter not matched: {item_id}", err=True)
-                    return None
-            else:
-                if t not in item_tags:
-                    typer.echo(f"Tag filter not matched: {item_id}", err=True)
-                    return None
-
     if _is_ids():
         return data.get("item", {}).get("id", item_id)
-    if _is_json(json_output):
-        return json.dumps(data, indent=2)
     return _render_context(data)
 
 
@@ -1565,12 +1595,13 @@ def find(
         raise typer.Exit(1)
 
     port = _get_port()
-    tag_filter, _ = _parse_tag_args(tag)
+    tag_filter, tag_keys = _parse_tag_args(tag)
 
     body: dict = {
         "query": query if not id else None,
         "similar_to": id,
         "tags": tag_filter or None,
+        **({"tag_keys": tag_keys} if tag_keys else {}),
         "limit": limit,
         "deep": deep or None,
         "deep_follow_depth": deep_depth if deep_depth is not None else None,
@@ -1806,27 +1837,7 @@ def put(
     (source,) = _expand_stdin_templates(source)
     tags = _expand_stdin_tag_list(tags)
 
-    parsed_tags: dict = {}
-    for t in (tags or []):
-        if "=" not in t:
-            hint = f"Invalid tag format: {t!r}."
-            if ":" in t:
-                k2, v2 = t.split(":", 1)
-                hint += f" Did you mean: {k2}={v2}?"
-            else:
-                hint += " Use key=value"
-            typer.echo(hint, err=True)
-            raise typer.Exit(1)
-        k, v = t.split("=", 1)
-        key = k.casefold()
-        existing = parsed_tags.get(key)
-        if existing is None:
-            parsed_tags[key] = v
-        elif isinstance(existing, list):
-            if v not in existing:
-                existing.append(v)
-        elif existing != v:
-            parsed_tags[key] = [existing, v]
+    parsed_tags = _write_tag_args(tags)
 
     use_now_put_path = _should_use_now_put_path(
         source,
@@ -2043,8 +2054,8 @@ def tag(
         keep tag doc:1 --remove obsolete_tag
         keep tag doc:1 --remove-value speaker=Bob
     """
-    set_tags, _ = _parse_tag_args(tags)
-    rv_dict, _ = _parse_tag_args(remove_values)
+    set_tags = _write_tag_args(tags)
+    rv_dict = _write_tag_args(remove_values)
 
     if not set_tags and not remove and not rv_dict:
         typer.echo("Error: Specify at least one --tag, --remove, or --remove-value", err=True)
@@ -2059,12 +2070,15 @@ def tag(
     if rv_dict:
         body["remove_values"] = rv_dict
 
+    responses = []
     for doc_id in ids:
         data = _patch(port, f"/v1/notes/{_q(doc_id)}/tags", body)
         if _is_json(json_output):
-            typer.echo(json.dumps(data, indent=2))
+            responses.append(data)
         else:
             typer.echo(f"{data.get('id', doc_id)} tagged.")
+    if responses:
+        typer.echo(json.dumps(responses[0] if len(ids) == 1 else responses, indent=2))
 
 
 @app.command("tag-update", hidden=True)
@@ -2153,7 +2167,7 @@ def now(
             cfg = load_or_create_config(config_dir)
             if len(content) > cfg.max_inline_length:
                 content = content[:cfg.max_inline_length]
-        parsed_tags, _ = _parse_tag_args(tags)
+        parsed_tags = _write_tag_args(tags)
         # Mirror flow_client.set_now_item: a scoped now also carries a
         # ``user`` tag so downstream queries can find sibling chains.
         if resolved_scope:

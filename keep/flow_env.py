@@ -29,6 +29,7 @@ class FlowRuntimeEnv(Protocol):
         query: str | None = None,
         *,
         tags: dict[str, Any] | None = None,
+        tag_keys: list[str] | None = None,
         similar_to: str | None = None,
         stored_only: bool = False,
         limit: int = 10,
@@ -46,6 +47,7 @@ class FlowRuntimeEnv(Protocol):
         *,
         prefix: str | None = None,
         tags: dict[str, Any] | None = None,
+        tag_keys: list[str] | None = None,
         since: str | None = None,
         until: str | None = None,
         order_by: str = "updated",
@@ -225,6 +227,7 @@ class LocalFlowEnvironment:
         query: str | None = None,
         *,
         tags: dict[str, Any] | None = None,
+        tag_keys: list[str] | None = None,
         similar_to: str | None = None,
         stored_only: bool = False,
         limit: int = 10,
@@ -255,6 +258,7 @@ class LocalFlowEnvironment:
             deep=deep,
             deep_follow_depth=deep_follow_depth,
             scope=scope,
+            **({"tag_keys": tag_keys} if tag_keys else {}),
         )
 
     def list_items(
@@ -262,6 +266,7 @@ class LocalFlowEnvironment:
         *,
         prefix: str | None = None,
         tags: dict[str, Any] | None = None,
+        tag_keys: list[str] | None = None,
         since: str | None = None,
         until: str | None = None,
         order_by: str = "updated",
@@ -276,6 +281,7 @@ class LocalFlowEnvironment:
             order_by=order_by,
             include_hidden=include_hidden,
             limit=limit,
+            **({"tag_keys": tag_keys} if tag_keys else {}),
         )
 
     def list_parts(self, id: str) -> list[Any]:

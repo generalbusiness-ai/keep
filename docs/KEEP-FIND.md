@@ -14,7 +14,7 @@ keep find --id ID                     # Find notes similar to an existing note
 | Option | Description |
 |--------|-------------|
 | `--id ID` | Find notes similar to this ID (instead of text query) |
-| `-t`, `--tag KEY=VALUE` | Filter by tag (repeatable, AND logic) |
+| `-t`, `--tag KEY[=VALUE]` | Require a key or a specific value. Repeat to require every condition. |
 | `-l`, `--limit N` | Maximum results (default 10) |
 | `--since DURATION` | Only notes updated since (see time filtering below) |
 | `--until DURATION` | Only notes updated before (see time filtering below) |
@@ -23,13 +23,22 @@ keep find --id ID                     # Find notes similar to an existing note
 | `-a`, `--all` | Include hidden system notes (IDs starting with `.`) |
 | `-S`, `--scope GLOB` | Constrain results to IDs matching glob pattern |
 
+## Tag filters
+
+```bash
+keep find "budget" -t project               # Any project
+keep find "budget" -t topic=plan -t topic=tax
+```
+
+The second query requires both `topic` values. Keys are case-insensitive. Values use the exact stored spelling. Filters apply to both semantic and full-text search.
+
 ## Unified search
 
 Search is unified semantic + full-text: a query like "authentication" finds notes by meaning using embeddings *and* by matching words in summaries. Results from both strategies are merged and ranked.
 
 ## Similar-to-note search
 
-Find notes similar to an existing document:
+Find notes similar to an existing note.
 
 ```bash
 keep find --id file:///path/to/doc.md           # Similar to this document

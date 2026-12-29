@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from .types import SYSTEM_TAG_PREFIX, Item, note_display_name
+from .types import SYSTEM_TAG_PREFIX, Item, base_note_id, note_display_name
 
 
 def _tok(text: str) -> int:
@@ -21,10 +21,6 @@ def _tag_display_value(value) -> str:
     if isinstance(value, list):
         return "[" + ", ".join(str(v) for v in value) + "]"
     return str(value)
-
-
-def _base_id(id_value: str) -> str:
-    return id_value.split("@")[0] if "@" in id_value else id_value
 
 
 def _deep_key(deep_item: Item) -> str:
@@ -331,7 +327,7 @@ def plan_find_context_render(
 
     if deep_primary_cap is not None and deep_groups and len(candidate_items) > deep_primary_cap:
         def _has_deep_group(it: Item) -> bool:
-            bid = _base_id(it.id)
+            bid = base_note_id(it.id)
             return bid in deep_groups or it.id in deep_groups
 
         candidate_items.sort(key=lambda it: (
@@ -488,7 +484,7 @@ def plan_find_context_render(
         rendered_map: dict[str, FindContextBlockPlan] = {}
         block_order: list[int] = []
         for block in blocks:
-            parent_id = _base_id(block.item.id)
+            parent_id = base_note_id(block.item.id)
             rendered_map[parent_id] = block
             rendered_map[block.item.id] = block
             bid = id(block)
@@ -502,7 +498,7 @@ def plan_find_context_render(
                 continue
             bid = id(block)
             for deep_item in group:
-                parent_id = _base_id(deep_item.id)
+                parent_id = base_note_id(deep_item.id)
                 bkey = (bid, parent_id)
                 bucket = bundles.setdefault(
                     bkey,

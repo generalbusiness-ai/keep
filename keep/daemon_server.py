@@ -179,6 +179,7 @@ class FindRequest(_RequestBody):
 
     query: str | None = None
     tags: TagMap | None = None
+    tag_keys: list[str] | None = None
     similar_to: str | None = None
     limit: StrictInt = 10
     since: str | None = None
@@ -835,6 +836,7 @@ class DaemonRequestHandler(BaseHTTPRequestHandler):
             self.keeper,
             query=req.query,
             tags=req.tags,
+            tag_keys=req.tag_keys,
             similar_to=req.similar_to,
             limit=req.limit,
             since=req.since,

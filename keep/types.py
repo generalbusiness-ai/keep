@@ -102,7 +102,12 @@ _PART_ID_RE = re.compile(r'@[pP]\{?\d+\}?$')
 _VERSION_REF_RE = re.compile(r'@V\{(-?\d+)\}$')
 
 # Combined: any ref suffix (@V{N}, @P{N}, @p{N})
-_REF_SUFFIX_RE = re.compile(r'@([VvPp])\{?(\d+)\}?$')
+_REF_SUFFIX_RE = re.compile(r'@(?:[Vv](?:\{-?\d+\}|\d+)|[Pp](?:\{\d+\}|\d+))$')
+
+
+def base_note_id(note_id: str) -> str:
+    """Remove only a final version or part selector, preserving email and URI IDs."""
+    return _REF_SUFFIX_RE.sub("", note_id)
 
 
 def is_part_id(id: str) -> bool:
@@ -510,6 +515,21 @@ def iter_tag_pairs(tags: dict[str, Any], *, include_system: bool = True) -> Iter
             continue
         for value in tag_values(tags, key):
             yield key, value
+
+
+def matches_tag_filter(
+    tags: dict[str, Any], filters: dict[str, Any], *, ignore_case: bool = False,
+) -> bool:
+    """Match every requested member. An empty list asks only for the key."""
+    for key in filters:
+        actual = tag_values(tags, key)
+        wanted = tag_values(filters, key)
+        if ignore_case:
+            actual = [v.casefold() for v in actual]
+            wanted = [v.casefold() for v in wanted]
+        if not actual or not set(wanted).issubset(actual):
+            return False
+    return True
 
 
 def casefold_tags(tags: dict[str, Any]) -> TagMap:

@@ -290,7 +290,7 @@ class RemoteKeeper:
         tags = data.get("tags", {})
         if not isinstance(tags, dict):
             tags = {}
-        tags = {str(k): str(v) for k, v in tags.items()}
+        tags = {str(k): v if isinstance(v, list) else str(v) for k, v in tags.items()}
         if data.get("created_at"):
             tags.setdefault("_created", str(data["created_at"]))
         if data.get("updated_at"):
@@ -440,7 +440,9 @@ class RemoteKeeper:
         query: Optional[str] = None,
         *,
         tags: Optional[TagMap] = None,
+        tag_keys: Optional[list[str]] = None,
         similar_to: Optional[str] = None,
+        stored_only: bool = False,
         limit: int = 10,
         since: Optional[str] = None,
         until: Optional[str] = None,
@@ -454,7 +456,9 @@ class RemoteKeeper:
             self,
             query,
             tags=tags,
+            tag_keys=tag_keys,
             similar_to=similar_to,
+            stored_only=stored_only,
             limit=limit,
             since=since,
             until=until,

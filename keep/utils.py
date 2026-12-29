@@ -21,6 +21,7 @@ from .markdown_frontmatter import (
     is_writable_markdown_frontmatter_key,
 )
 from .types import (
+    base_note_id,
     Item,
     SYSTEM_TAG_PREFIX,
     is_system_id,
@@ -206,7 +207,7 @@ def _enrich_updated_date(items: list, doc_store, doc_coll: str) -> None:
         if "_updated_date" in item.tags:
             continue
         base_id = item.tags.get("_base_id",
-                                item.id.split("@")[0] if "@" in item.id else item.id)
+                                base_note_id(item.id))
         needs.setdefault(base_id, []).append(item)
     if not needs:
         return

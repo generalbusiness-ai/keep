@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Optional
 
 from .types import (
+    base_note_id,
     EvidenceUnit,
     ContextWindow,
     Item,
@@ -194,12 +195,7 @@ class SearchAugmentationMixin:
         #    Only exclude items from the top_k (not the full over-fetched pool)
         #    so genuine bridge items aren't accidentally excluded.
         top_ids = {item.id for item in primary_items[:top_k]}
-        top_parents = set()
-        for pid in top_ids:
-            if "@" in pid:
-                top_parents.add(pid.split("@")[0])
-            else:
-                top_parents.add(pid)
+        top_parents = {base_note_id(pid) for pid in top_ids}
 
         candidates: dict[str, Item] = {}        # parent_id -> Item
         candidate_tags: dict[str, set] = {}     # parent_id -> matched (k, v)
@@ -222,8 +218,8 @@ class SearchAugmentationMixin:
             for r in results:
                 # Collapse to parent ID
                 raw_id = r.id
-                is_child = "@" in raw_id
-                parent_id = raw_id.split("@")[0] if is_child else raw_id
+                parent_id = base_note_id(raw_id)
+                is_child = parent_id != raw_id
                 # Skip primaries (both raw and uplifted)
                 if raw_id in top_ids or parent_id in top_parents:
                     continue
@@ -403,7 +399,7 @@ class SearchAugmentationMixin:
         top_ids = set(exclude_ids) if exclude_ids is not None else set()
 
         for item in primary_items[:top_k]:
-            parent_id = item.id.split("@")[0] if "@" in item.id else item.id
+            parent_id = base_note_id(item.id)
             if exclude_ids is None:
                 top_ids.add(parent_id)
             sources: set[str] = set()
@@ -459,7 +455,7 @@ class SearchAugmentationMixin:
         )
         sem_items = []
         for r in sem_results:
-            base = r.id.split("@")[0] if "@" in r.id else r.id
+            base = base_note_id(r.id)
             if base in all_source_ids:
                 sem_items.append(r.to_item())
 
