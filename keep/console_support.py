@@ -800,7 +800,10 @@ def _authoritative_remote(config):
     return remote
 
 
-def _get_keeper(store: Optional[Path], *, _force_local: bool = False) -> "Keeper":
+def _get_keeper(
+    store: Optional[Path], *, _force_local: bool = False,
+    defer_startup_maintenance: bool = False,
+) -> "Keeper":
     """Initialize memory, handling errors gracefully.
 
     Returns a local Keeper or RemoteKeeper depending on authoritative-store
@@ -889,7 +892,10 @@ def _get_keeper(store: Optional[Path], *, _force_local: bool = False) -> "Keeper
             store_path = Path(actual_store).resolve() if actual_store else None
             wizard_config = run_wizard(wizard_config_dir, store_path)
 
-        kp = Keeper(actual_store, config=wizard_config)
+        kp = Keeper(
+            actual_store, config=wizard_config,
+            defer_startup_maintenance=defer_startup_maintenance,
+        )
         # Ensure close() runs before interpreter shutdown to release model locks
         atexit.register(kp.close)
 

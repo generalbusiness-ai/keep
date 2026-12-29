@@ -293,3 +293,135 @@ def test_merge_normalizes_ids_before_checking_existing_notes(keeper):
     assert stats["skipped"] == 1
     assert stats["imported"] == 0
     assert keeper.get("caf\u00e9").summary == "existing"
+
+
+def test_cli_confirms_and_reports_exact_counts_for_one_note(settings, tmp_path):
+    """Verify the counts a person sees before and after replacing their store."""
+    with closing(Keeper(settings, defer_startup_maintenance=True)) as kp:
+        kp.import_data(payload(_make_doc("prior", "keep until confirmed")))
+    incoming = payload(_make_doc("one", "current", versions=[
+        {"version": 2, "summary": "previous", "created_at": "2026-01-01"},
+    ]))
+    path = tmp_path / "backup.json"
+    path.write_text(json.dumps(incoming))
+    runner = CliRunner()
+    args = ["data", "import", str(path), "--mode", "replace"]
+    declined = runner.invoke(cli_app.app, args, input="n\n")
+    assert declined.exit_code == 0 and read_ids(settings) == ["prior"]
+    assert "import 1 note from" in declined.stdout
+    confirmed = runner.invoke(cli_app.app, args, input="y\n")
+    assert confirmed.exit_code == 0 and read_ids(settings) == ["one"]
+    assert "Imported 1 note (1 version, 0 parts)" in confirmed.stderr
+    exported = runner.invoke(cli_app.app, ["data", "export", str(path)])
+    assert exported.exit_code == 0
+    assert "Exported 1 note (1 version, 0 parts)" in exported.stderr
+    note, = json.loads(path.read_text())["documents"]
+    assert (note["summary"], note["versions"][0]["summary"]) == ("current", "previous")
+
+
+def test_replace_without_system_notes_keeps_live_daemon_and_links(keeper, settings, cli):
+    """The CLI opens its own store. The daemon must work before any restart."""
+    keeper.put("old value", id="old")
+    keeper.put("original", id="quote", tags={"speaker": "Alice"})
+    keeper.put("revision", id="quote", tags={"speaker": "Bob"})
+    backup = keeper.export_data(include_system=False)
+    assert not any(note["id"].startswith(".") for note in backup["documents"])
+    with closing(Keeper(settings, defer_startup_maintenance=True)) as writer:
+        stats = writer.import_data(backup, mode="replace")
+        assert stats["imported"] == len(backup["documents"])
+        assert not any(
+            row["work_id"].startswith(".state/") for row in writer._pending_queue.list_pending()
+        )
+    result = cli("--json", "get", "quote")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["item"]["summary"] == "revision"
+    db = keeper._document_store
+    assert db.get_inverse_edges("default", "Bob")[0][:2] == ("said", "quote")
+    assert db.get_inverse_version_edges("default", "Alice")[0][:2] == ("said", "quote")
+    result = cli("del", "quote")
+    assert result.exit_code == 0 and keeper.get("quote").summary == "original", result.output
+    result = cli("del", "--permanent", "old")
+    assert result.exit_code == 0 and keeper.get("old") is None, result.output
+
+
+def test_replace_refreshes_tag_definitions_in_live_daemon(keeper, settings, cli):
+    """A cached miss in the daemon must not hide an imported relationship."""
+    keeper.put("before", id="old", tags={"reviewer": "Alice"})
+    assert not keeper._get_tagdoc_tags("reviewer", "default")
+    system = [d for d in keeper.export_data()["documents"] if d["id"].startswith(".")]
+    incoming = payload(
+        *system,
+        _make_doc(".tag/reviewer", "Reviewer", tags={"_inverse": "reviewed"}),
+        _make_doc("Alice", "Reader"),
+    )
+    with closing(Keeper(settings, defer_startup_maintenance=True)) as writer:
+        writer.import_data(incoming, mode="replace")
+    result = cli("put", "after", "--id", "new", "-t", "reviewer=Alice")
+    assert result.exit_code == 0, result.output
+    assert keeper._document_store.find_by_inverse_edge("default", "reviewed", "new") == ["Alice"]
+
+
+def test_upgrading_other_bundled_notes_preserves_edited_prompt(keeper):
+    """A package change elsewhere must not reset an unchanged prompt override."""
+    note_id = ".prompt/agent/reflect"
+    original = keeper.get(note_id)
+    keeper.put("My own reflection instructions", id=note_id)
+    assert keeper.get(note_id).summary != original.summary
+    assert keeper.get(note_id).tags.get("bundled_hash") == original.tags["bundled_hash"]
+    keeper._config.system_docs_hash = "previous-release"
+    keeper._migrate_system_documents()
+    assert keeper.get(note_id).summary == "My own reflection instructions"
+    assert keeper.list_versions(note_id)[0].summary == original.summary
+
+
+def test_restore_custom_prompt_on_fresh_store_preserves_body(settings):
+    """Older exports may have no hash linking an override to its original base."""
+    note_id = ".prompt/agent/reflect"
+    backup = payload(_make_doc(note_id, "Read this before reflecting", tags={"context": "prompt"}))
+    with closing(Keeper(settings, defer_startup_maintenance=True)) as kp:
+        stats = kp.import_data(backup, mode="replace")
+        assert stats["queued"] == 0
+        assert kp.get(note_id).summary == "Read this before reflecting"
+    with closing(Keeper(settings, defer_startup_maintenance=True)) as reopened:
+        reopened.ensure_sysdocs()
+        assert reopened.get(note_id).summary == "Read this before reflecting"
+
+
+def test_live_search_reloads_stopwords_after_restore(keeper, settings):
+    """An open FTS reader must honor a restored .stop note on the next search."""
+    assert "keepfixture" not in keeper._document_store.get_stopwords()
+    with closing(Keeper(settings, defer_startup_maintenance=True)) as writer:
+        writer.import_data(payload(_make_doc(".stop", "keepfixture")), mode="replace")
+    assert "keepfixture" in keeper._document_store.get_stopwords()
+
+
+@pytest.mark.parametrize("pairs", [
+    [("author", "works"), ("works", "editor")],
+    [("author", "works"), ("editor", "works")],
+    [("author", "said")],  # The bundled definition links "said" to "speaker".
+])
+def test_conflicting_inverse_definitions_fail_before_replacement(keeper, pairs):
+    keeper.put("earlier", id="prior")
+    incoming = payload(*[
+        _make_doc(f".tag/{key}", "Relationship", tags={"_inverse": inverse})
+        for key, inverse in pairs
+    ])
+    with pytest.raises(ValueError, match="Inverse conflict"):
+        keeper.import_data(incoming, mode="replace")
+    assert keeper.get("prior").summary == "earlier"
+    assert keeper._document_store.pending_restore("default") is None
+
+
+def test_cli_backups_do_not_start_background_reconciliation(settings, tmp_path, monkeypatch):
+    """A second CLI process should leave index maintenance to the daemon."""
+    calls = []
+    monkeypatch.setattr(Keeper, "_check_store_consistency", lambda *a, **kw: calls.append("scan"))
+    path = tmp_path / "notes.json"
+    path.write_text(json.dumps(payload(_make_doc("one", "note"))))
+    runner = CliRunner()
+    result = runner.invoke(cli_app.app, ["data", "import", str(path)])
+    assert result.exit_code == 0, result.output
+    result = runner.invoke(cli_app.app, ["data", "export", str(path)])
+    assert result.exit_code == 0, result.output
+    assert json.loads(path.read_text())["documents"][0]["id"] == "one"
+    assert calls == []

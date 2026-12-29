@@ -224,6 +224,7 @@ class DocumentStore:
         self._lock = threading.RLock()
         self._fts_available = False
         self._stopwords: Optional[frozenset[str]] = None
+        self._stopwords_generation: str | None = None
         self.migrated_parts_for_reindex: list[dict[str, Any]] = []
         self._sqlite_slow_ms = _env_float("KEEP_SQLITE_SLOW_MS", DEFAULT_SQLITE_SLOW_MS)
         self._sqlite_progress_ms = _env_float(
@@ -1512,8 +1513,10 @@ class DocumentStore:
     def _migrate_to_v17(self) -> None:
         """A restore can outlive the process that commits the new notes."""
         self._execute("""
-            CREATE TABLE IF NOT EXISTS pending_restores (
-                collection TEXT PRIMARY KEY, cutover TEXT NOT NULL
+            CREATE TABLE IF NOT EXISTS import_state (
+                collection TEXT PRIMARY KEY,
+                changed_at TEXT NOT NULL,
+                pending_restore TEXT
             )
         """)
 
@@ -3211,8 +3214,10 @@ class DocumentStore:
 
     def _get_stopwords(self) -> frozenset[str]:
         """Load stopwords, checking for a `.stop` override in the store."""
-        if self._stopwords is not None:
+        generation = self.import_generation("default")
+        if self._stopwords is not None and self._stopwords_generation == generation:
             return self._stopwords
+        self._stopwords_generation = generation
         # Check for user override in the store
         try:
             row = self._fetchone(
@@ -4208,15 +4213,20 @@ class DocumentStore:
                 self._conn.rollback()
                 raise
 
+    def import_generation(self, collection: str) -> str | None:
+        """A durable change token shared by all clients, including the daemon."""
+        row = self._fetchone("SELECT changed_at FROM import_state WHERE collection = ?", (collection,))
+        return row[0] if row else None
+
     def pending_restore(self, collection: str) -> str | None:
         """Return the boundary for discarding work from the previous store."""
-        row = self._fetchone("SELECT cutover FROM pending_restores WHERE collection = ?", (collection,))
+        row = self._fetchone("SELECT pending_restore FROM import_state WHERE collection = ?", (collection,))
         return row[0] if row else None
 
     def finish_restore(self, collection: str, cutover: str) -> None:
         """Acknowledge only the restore whose index has been scheduled."""
         self._execute_write(
-            "DELETE FROM pending_restores WHERE collection = ? AND cutover = ?",
+            "UPDATE import_state SET pending_restore = NULL WHERE collection = ? AND pending_restore = ?",
             (collection, cutover),
         )
 
@@ -4315,13 +4325,16 @@ class DocumentStore:
                         collection, source_id,
                     )
 
-                if replace:
-                    # The search index and work queues live outside this DB.
-                    # Make the obligation to rebuild them as durable as the notes.
-                    self._execute(
-                        "INSERT OR REPLACE INTO pending_restores VALUES (?, ?)",
-                        (collection, datetime.now(timezone.utc).isoformat()),
-                    )
+                if replace or doc_count:
+                    # Publish cache invalidation in the same transaction. A
+                    # later merge must not acknowledge an unfinished restore.
+                    now = datetime.now(timezone.utc).isoformat()
+                    self._execute("""
+                        INSERT INTO import_state (collection, changed_at, pending_restore)
+                        VALUES (?, ?, ?) ON CONFLICT(collection) DO UPDATE SET
+                            changed_at = excluded.changed_at,
+                            pending_restore = COALESCE(excluded.pending_restore, import_state.pending_restore)
+                    """, (collection, now, now if replace else None))
                 self._conn.commit()
                 self._stopwords = None
             except Exception:

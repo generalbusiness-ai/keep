@@ -4,7 +4,32 @@ from collections.abc import Iterable, Iterator
 from datetime import datetime
 from typing import Any
 
-from .types import is_part_id, normalize_id
+from .types import is_part_id, normalize_id, tag_values
+
+
+def check_inverse_definitions(notes: Iterable[dict]) -> None:
+    """Validate both directions before a replacement commits.
+
+    Even if a reverse definition is absent, Keep will create it. Two
+    predicates claiming the same reverse name therefore also conflict.
+    """
+    links: dict[str, str] = {}
+    for note in notes:
+        note_id = note["id"]
+        if not note_id.startswith(".tag/") or "/" in note_id[5:]:
+            continue
+        key = note_id[5:]
+        names = tag_values(note.get("tags", {}), "_inverse")
+        for name in names:
+            if not name:
+                continue
+            for source, target in ((key, name), (name, key)):
+                previous = links.setdefault(source, target)
+                if previous != target:
+                    raise ValueError(
+                        f"Inverse conflict: .tag/{source} would need both "
+                        f"{previous!r} and {target!r} as its inverse"
+                    )
 
 
 def export_note(record, versions, parts) -> dict[str, Any]:

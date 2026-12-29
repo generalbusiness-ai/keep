@@ -55,7 +55,7 @@ from .analyzers import (
     extract_prompt_section,
 )
 from .backend import NullPendingQueue, create_stores
-from .backup import checked_notes, export_note, validate_backup
+from .backup import check_inverse_definitions, checked_notes, export_note, validate_backup
 from .config import load_or_create_config, save_config, StoreConfig, EmbeddingIdentity
 from .console_support import expand_prompt
 from .markdown_import import load_markdown_import
@@ -180,6 +180,7 @@ from .system_docs import (
     SYSTEM_DOC_IDS,
     _load_frontmatter,
     migrate_system_documents,
+    missing_system_notes,
     reset_system_documents,
     system_doc_migration_needed,
 )
@@ -340,6 +341,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         self._ignore_patterns: Optional[list[str]] = None
         self._ignore_patterns_ts: float = 0.0
         self._context_cache = ContextCache()
+        self._import_generation = self._current_import_generation()
         # Some startup maintenance paths can route through flow-backed writes
         # and therefore call ensure_sysdocs(). Initialize this sentinel before
         # any migration step that might create stubs or otherwise re-enter the
@@ -1333,8 +1335,26 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         finally:
             recon_ds.close()
 
+    def _current_import_generation(self) -> str | None:
+        generation = getattr(self._document_store, "import_generation", None)
+        return generation(self._resolve_doc_collection()) if callable(generation) else None
+
+    def _invalidate_import_caches(self, generation: str | None) -> None:
+        """Never reuse tag definitions or context from before an import."""
+        self._tagdoc_cache.clear()
+        self._cel_cache.clear()
+        self._invalidate_ignore_cache()
+        self._context_cache.clear()
+        self._import_generation = generation
+
     def ensure_sysdocs(self) -> None:
         """Run deferred system-doc migration if needed (idempotent, best-effort)."""
+        # Imports can commit on a separate connection while the daemon stays
+        # open. Check once per flow, not for every note or tag in a batch.
+        generation = self._current_import_generation()
+        if generation != self._import_generation:
+            self._invalidate_import_caches(generation)
+            self._needs_sysdoc_migration = system_doc_migration_needed(self)
         if not self._needs_sysdoc_migration:
             return
         with _get_tracer("keeper").start_as_current_span("ensure_sysdocs"):
@@ -1684,7 +1704,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         """
         doc_coll = self._resolve_doc_collection()
         doc_ids = self._document_store.list_ids(doc_coll)
-        return self._enqueue_reindex_ids([i for i in doc_ids if not i.startswith(".")])
+        return self._enqueue_reindex_ids(doc_ids)
 
     def _enqueue_reindex_ids(self, doc_ids: list[str], *, restore_links: bool = False) -> dict:
         """Read the committed records, including full version and part history."""
@@ -1695,6 +1715,8 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         batch: list[tuple[str, str, str, str, dict | None]] = []
         BATCH_SIZE = 200
 
+        # Bundled and custom system notes are looked up by ID only.
+        doc_ids = [doc_id for doc_id in doc_ids if not is_system_id(doc_id)]
         for i in range(0, len(doc_ids), BATCH_SIZE):
             chunk_ids = doc_ids[i:i + BATCH_SIZE]
             records = self._document_store.get_many(doc_coll, chunk_ids)
@@ -2109,16 +2131,18 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         # An older external store without atomic replacement must reject
         # this call before any destructive operation takes place.
         if replace:
-            stats = self._document_store.import_batch(doc_coll, to_import, replace=True)
+            # Restore flow and tag definitions alongside the notes. The
+            # transaction also needs the definitions to rebuild version links.
+            defaults = missing_system_notes(to_import)
+            replacement = to_import + defaults
+            check_inverse_definitions(replacement)
+            stats = self._document_store.import_batch(doc_coll, replacement, replace=True)
+            stats["documents"] -= len(defaults)
         else:
             stats = self._document_store.import_batch(doc_coll, to_import)
-        self._tagdoc_cache.clear()
-        self._cel_cache.clear()
-        self._invalidate_ignore_cache()
-        self._context_cache.clear()
+        self._invalidate_import_caches(self._current_import_generation())
 
         if replace:
-            self._needs_sysdoc_migration = system_doc_migration_needed(self)
             pending = getattr(self._document_store, "pending_restore", None)
             cutover = pending(doc_coll) if callable(pending) else None
             try:
@@ -2154,6 +2178,10 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         chroma_coll = self._resolve_chroma_collection()
         if chroma_coll in self._store.list_collections():
             self._store.delete_collection(chroma_coll)
+        # Upgrade old bundled definitions and re-create inverse definitions
+        # before rebuilding links. Recovery on a later open follows this path too.
+        self._migrate_system_documents()
+        self._needs_sysdoc_migration = False
         counts = self._enqueue_reindex_ids(
             self._document_store.list_ids(doc_coll), restore_links=True,
         )

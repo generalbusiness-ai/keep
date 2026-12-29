@@ -181,6 +181,54 @@ def _bundled_doc_hash(content: str, tags: dict[str, str]) -> str:
     return hashlib.sha256(encoded).hexdigest()[-10:]
 
 
+def _bundled_definition(path: Path) -> tuple[str, dict[str, str]]:
+    """Use identical content and hash tags on first install, upgrade and restore."""
+    content, tags = _load_frontmatter(path)
+    tags["category"] = "system"
+    tags["bundled_hash"] = _content_hash(content)
+    tags["bundled_doc_hash"] = _bundled_doc_hash(content, tags)
+    return content, tags
+
+
+def _stamp_definition(tags: dict[str, str]) -> str:
+    from .types import utc_now
+
+    now = utc_now()
+    tags.setdefault("_created", now)
+    tags["_updated"] = now
+    tags["_updated_date"] = now[:10]
+    tags["_source"] = "inline"
+    return now
+
+
+def missing_system_notes(documents: list[dict]) -> list[dict]:
+    """Fill gaps in a replacement backup before committing it.
+
+    A running daemon reads its flows from the store. It must never see a
+    replacement without those flows, even when the backup omits system
+    notes. Leave explicit and legacy overrides to the normal migration.
+    """
+    files = _all_system_doc_ids()
+    present = {note["id"] for note in documents}
+    present.update(new for old, new in _OLD_ID_RENAMES.items() if old in present)
+    for note in documents:
+        if note["id"].startswith("file://") and note.get("tags", {}).get("category") == "system":
+            renamed = files.get(Path(note["id"]).name)
+            if renamed:
+                present.add(renamed)
+    defaults = []
+    for rel_path, note_id in files.items():
+        if note_id in present:
+            continue
+        content, tags = _bundled_definition(SYSTEM_DOC_DIR / rel_path)
+        now = _stamp_definition(tags)
+        defaults.append({
+            "id": note_id, "summary": content, "tags": tags, "content_hash": tags["bundled_hash"],
+            "created_at": now, "updated_at": now, "accessed_at": now,
+        })
+    return defaults
+
+
 def _bundled_docs_hash() -> str:
     """Composite hash of all bundled system doc files.
 
@@ -376,12 +424,9 @@ def migrate_system_documents(keeper: "Keeper", progress=None) -> dict:
             continue
 
         try:
-            content, tags = _load_frontmatter(path)
-            bundled_hash = _content_hash(content)
-            tags["category"] = "system"
-            bundled_doc_hash = _bundled_doc_hash(content, tags)
-            tags["bundled_hash"] = bundled_hash
-            tags["bundled_doc_hash"] = bundled_doc_hash
+            content, tags = _bundled_definition(path)
+            bundled_hash = tags["bundled_hash"]
+            bundled_doc_hash = tags["bundled_doc_hash"]
 
             # Check existing doc: skip if unchanged, update base if user edited
             existing_doc = keeper._document_store.get(doc_coll, new_id)
@@ -411,7 +456,12 @@ def migrate_system_documents(keeper: "Keeper", progress=None) -> dict:
                     # Head body matches the bundled file. Repair or refresh the
                     # bundled-managed tags and bundled_doc_hash in-place.
                     existing_doc = None
-                if prev_hash and prev_hash != bundled_hash and actual_hash != prev_hash:
+                elif not prev_hash or prev_hash == bundled_hash:
+                    # A different bundled note can trigger this scan. Preserve
+                    # local edits, including overrides from older backups that
+                    # have no hash identifying their original bundled content.
+                    continue
+                elif actual_hash != prev_hash:
                     # User has modified the doc — update the archived base
                     # version so reverting restores the latest bundled content.
                     base_ver = keeper._document_store.find_version_by_content_hash(
@@ -440,12 +490,7 @@ def migrate_system_documents(keeper: "Keeper", progress=None) -> dict:
             # System docs are reference material - store full verbatim content.
             # Use archive=False to update in-place without creating spurious
             # version history (the old bundled content is not worth keeping).
-            from .types import utc_now as _utc_now
-            now_ts = _utc_now()
-            tags.setdefault("_created", now_ts)
-            tags["_updated"] = now_ts
-            tags["_updated_date"] = now_ts[:10]
-            tags["_source"] = "inline"
+            _stamp_definition(tags)
             keeper._document_store.upsert(
                 collection=doc_coll, id=new_id, summary=content,
                 tags=tags, content_hash=bundled_hash,
@@ -521,7 +566,6 @@ def reset_system_documents(keeper: "Keeper") -> dict:
         Dict with stats: reset count, versions_deleted count
     """
     from .config import save_config
-    from .types import utc_now as _utc_now
 
     stats = {"reset": 0, "versions_deleted": 0}
     doc_coll = keeper._resolve_doc_collection()
@@ -533,17 +577,9 @@ def reset_system_documents(keeper: "Keeper") -> dict:
             continue
 
         try:
-            content, tags = _load_frontmatter(path)
-            bundled_hash = _content_hash(content)
-            tags["category"] = "system"
-            tags["bundled_doc_hash"] = _bundled_doc_hash(content, tags)
-            tags["bundled_hash"] = bundled_hash
-
-            now_ts = _utc_now()
-            tags.setdefault("_created", now_ts)
-            tags["_updated"] = now_ts
-            tags["_updated_date"] = now_ts[:10]
-            tags["_source"] = "inline"
+            content, tags = _bundled_definition(path)
+            bundled_hash = tags["bundled_hash"]
+            _stamp_definition(tags)
 
             # Delete all archived versions (user overrides)
             n_deleted = keeper._document_store.delete_all_versions(

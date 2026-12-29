@@ -636,7 +636,8 @@ def _read_stdin_text() -> str:
 
 def _get_export_host():
     store = Path(_global_store).resolve() if _global_store else None
-    return _get_keeper(store)
+    # Reading a snapshot must not trigger an index scan or start a worker.
+    return _get_keeper(store, defer_startup_maintenance=True)
 
 
 def _supports_local_markdown_export(host: object) -> bool:
@@ -2842,6 +2843,18 @@ def _clear_progress_line() -> None:
     sys.stderr.flush()
 
 
+def _count_label(count: int, unit: str) -> str:
+    """Use the same units in the replacement prompt and its receipt."""
+    return f"{count} {unit}" if count == 1 else f"{count} {unit}s"
+
+
+def _backup_counts(notes: int, versions: int, parts: int) -> str:
+    return (
+        f"{_count_label(notes, 'note')} "
+        f"({_count_label(versions, 'version')}, {_count_label(parts, 'part')})"
+    )
+
+
 @data_app.command("export")
 def data_export(
     output: Annotated[Optional[str], typer.Argument(help="Output file path (JSON) or directory (markdown). Use '-' for stdout in JSON mode.", show_default=False)] = None,
@@ -3032,7 +3045,7 @@ def data_export(
             interval_suffix = f", interval={sync_interval}" if sync_interval != "PT30S" else ""
             typer.echo(
                 f"Markdown sync active: {sync_info.get('root', output)} "
-                f"({count} notes exported{interval_suffix})",
+                f"({_count_label(count, 'note')} exported{interval_suffix})",
                 err=True,
             )
             return
@@ -3095,8 +3108,7 @@ def data_export(
 
     if output != "-":
         typer.echo(
-            f"Exported {info['document_count']} notes "
-            f"({info['version_count']} versions, {info['part_count']} parts) "
+            f"Exported {_backup_counts(info['document_count'], info['version_count'], info['part_count'])} "
             f"to {output}",
             err=True,
         )
@@ -3184,17 +3196,17 @@ def _data_export_markdown(
 
     extras = []
     if include_parts:
-        extras.append(f"{info['part_count']} parts")
+        extras.append(_count_label(info['part_count'], "part"))
     if include_versions:
-        extras.append(f"{info['version_count']} versions")
+        extras.append(_count_label(info['version_count'], "version"))
     if extras:
         suffix = f" with {' and '.join(extras)}"
     else:
         suffix = (
-            f" (skipped {info['version_count']} versions, "
-            f"{info['part_count']} parts)"
+            f" (skipped {_count_label(info['version_count'], 'version')}, "
+            f"{_count_label(info['part_count'], 'part')})"
         )
-    typer.echo(f"Exported {count} notes to {output}{suffix}", err=True)
+    typer.echo(f"Exported {_count_label(count, 'note')} to {output}{suffix}", err=True)
 
 
 @data_app.command("import")
@@ -3203,7 +3215,7 @@ def data_import(
     mode: Annotated[str, typer.Option("--mode", "-m", help="merge or replace")] = "merge",
     format: Annotated[str, typer.Option("--format", "-f", help="auto, json, or md")] = "auto",
 ):
-    """Import documents from a JSON export or recursive markdown source."""
+    """Import notes from a JSON export or recursive Markdown source."""
     if mode not in ("merge", "replace"):
         typer.echo(f"Error: --mode must be 'merge' or 'replace', got '{mode}'", err=True)
         raise SystemExit(1)
@@ -3239,7 +3251,7 @@ def data_import(
             typer.echo(f"Import failed: {exc}", err=True)
             raise SystemExit(1) from exc
     if mode == "replace":
-        source = f"{len(notes)} notes" if data is not None else "Markdown"
+        source = _count_label(len(notes), "note") if data is not None else "Markdown"
         if not typer.confirm(f"This will delete all existing notes and import {source} from {file}. Continue?"):
             raise SystemExit(0)
 
@@ -3282,15 +3294,19 @@ def data_import(
         }
         stats = _post(_get_port(), "/v1/import", payload)
         typer.echo(
-            f"Imported {stats['imported']} notes "
-            f"({stats['versions']} versions, {stats['parts']} parts), "
+            f"Imported {_backup_counts(stats['imported'], stats['versions'], stats['parts'])}, "
             f"skipped {stats['skipped']}. "
             f"Queued {stats['queued']} for hosted processing.",
             err=True,
         )
         return
 
-    kp = _api.Keeper(store_path=_resolved_store_path() if _global_store else None)
+    # Leave startup reconciliation to the daemon. In particular it should
+    # not race a replacement with work derived from the previous notes.
+    kp = _api.Keeper(
+        store_path=_resolved_store_path() if _global_store else None,
+        defer_startup_maintenance=True,
+    )
     try:
         if import_format == "json":
             assert data is not None
@@ -3322,8 +3338,7 @@ def data_import(
         kp.close()
 
     typer.echo(
-        f"Imported {stats['imported']} notes "
-        f"({stats['versions']} versions, {stats['parts']} parts), "
+        f"Imported {_backup_counts(stats['imported'], stats['versions'], stats['parts'])}, "
         f"skipped {stats['skipped']}. "
         f"Queued {stats['queued']} for embedding.",
         err=True,

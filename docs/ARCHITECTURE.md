@@ -287,13 +287,15 @@ and continue on the background work queue.
 - Stores summaries, tags, timestamps, content hashes
 - Version history: archives previous versions on update
 - Parts table: structural decomposition from `analyze`
-- Schema versioning + migrations (current `SCHEMA_VERSION = 14`)
+- Schema versioning and migrations (current `SCHEMA_VERSION = 17`)
 - FTS index for keyword fallback search
 
 **[backup.py](../keep/backup.py)** and **[markdown_mirrors.py](../keep/markdown_mirrors.py)**
 - JSON exports read a stable snapshot in batches. Replacement validates the
   backup before committing the new notes, versions and parts together.
-- A pending restore marker lets the next opener finish index and link repairs.
+- The same transaction installs missing built-in notes and records the import in
+  `import_state`. Open daemons use that record to refresh cached definitions.
+  A pending restore marker lets the next opener finish index and link repairs.
 - Each Markdown mirror records its own cursor and outstanding changes. The
   daemon saves those plans before acknowledging the shared events.
 

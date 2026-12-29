@@ -188,9 +188,11 @@ parts and archived versions when present.
 - **merge** (default) imports new notes and skips IDs already present.
 - **replace** prompts for confirmation and replaces all notes, including system notes. Back up custom system notes with `--include-system` before replacing the store.
 
-Keep checks the backup structure, IDs, timestamps, version and part numbers, and any declared totals. It applies the same Unicode and URI normalization as `keep get` before checking for duplicate or existing IDs. A backup with two IDs that resolve to the same note is rejected. Store parts under their parent note. A missing `documents` array is an error. An explicit empty array can clear a store. An empty Markdown directory cannot.
+Keep checks the backup structure, IDs, timestamps, version and part numbers, and any declared totals. It applies the same Unicode and URI normalization as `keep get` before checking for duplicate or existing IDs. Keep rejects a backup with two IDs that resolve to the same note. Before local replacement, it also checks that each relationship has a single, consistent inverse. Store parts under their parent note. A missing `documents` array is an error. An explicit empty array can clear a store. An empty Markdown directory cannot.
 
-Local replacement runs in one transaction. A validation or database error leaves the previous notes intact. If indexing stops after the new notes are committed, reopening the store resumes the rebuild.
+Local replacement commits the notes, their history and any missing built-in notes together. A validation error or failed transaction leaves the previous notes intact. If indexing stops after the new notes are committed, reopening the store resumes the rebuild.
+
+The running daemon picks up the restored tag definitions and commands without a restart. Keep uses the built-in defaults for system notes absent from the backup. Include system notes in the backup to preserve your own prompts and tag definitions.
 
 ### After Import
 
@@ -246,7 +248,7 @@ You can use `keep get` and `keep list` immediately. Semantic search becomes avai
 - **Continuous Obsidian mirror:** `keep data export ~/vault --sync --include-parts` — the daemon keeps the vault up to date
 - **Migrate local to cloud:** Export from local store, import into hosted store (when supported)
 - **Transfer between machines:** Export, copy file, import
-- **Merge stores:** Export from one, `keep data import --store /other/path backup.json`
+- **Merge stores** by exporting from one store, then running `keep --store /other/path data import backup.json`.
 
 ## Python API
 
@@ -271,5 +273,5 @@ data = kp.export_data(include_system=False)       # Skip system docs
 stats = kp.import_data(data, mode="merge")        # Skip existing
 stats = kp.import_data(data, mode="replace")      # Replace the store
 stats = kp.import_markdown("~/vault", mode="merge")  # Recursive markdown import
-# stats = {"imported": 10, "skipped": 2, "versions": 5, "parts": 3, "queued": 10}
+# stats = {"imported": 10, "skipped": 2, "versions": 5, "parts": 3, "queued": 18}
 ```
