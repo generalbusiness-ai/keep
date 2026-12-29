@@ -20,6 +20,7 @@ import signal
 import subprocess as sp
 import tempfile
 import time as _time
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from typing import Annotated, Any, Optional
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -33,6 +34,7 @@ from keep.utils import _extract_markdown_frontmatter
 from keep.validate import state_doc_diagram
 
 from . import api as _api
+from .backup import checked_stream, validate_backup
 from . import console_support as _console_support
 from . import daemon_client as _daemon_client
 from . import markdown_import as _markdown_import
@@ -3069,38 +3071,32 @@ def data_export(
         )
         raise SystemExit(1)
 
-    kp = _get_export_host()
-    it = kp.export_iter(include_system=include_system)
-    header = next(it)
-    info = header["store_info"]
-    total = info["document_count"]
-    # Only show a progress bar when stderr is a real terminal.  Also skip
-    # when writing JSON to stdout ('-') — a user piping the export is
-    # likely capturing the stream and doesn't want decorative output
-    # written to stderr either.
-    show_progress = output != "-" and total > 0 and sys.stderr.isatty()
-
-    dest = sys.stdout if output == "-" else open(output, "w", encoding="utf-8")
     try:
-        dest.write("{\n")
-        for key in ("format", "version", "exported_at", "store_info"):
-            dest.write(f"  {json.dumps(key)}: {json.dumps(header[key], ensure_ascii=False)},\n")
-        dest.write('  "documents": [\n')
-        first = True
-        count = 0
-        for doc in it:
-            if not first:
-                dest.write(",\n")
-            dest.write("    " + json.dumps(doc, ensure_ascii=False))
-            first = False
-            count += 1
-            if show_progress:
-                _console_support._progress_bar(count, total, doc.get("id", ""), err=True)
-        dest.write("\n  ]\n}\n")
-    finally:
-        if dest is not sys.stdout:
-            dest.close()
-    kp.close()
+        # Publish last, only after the stream validates and the source closes.
+        with _backup_output(output) as dest, closing(_get_export_host()) as kp, ExitStack() as stack:
+            source = kp.export_iter(include_system=include_system)
+            if hasattr(source, "close"):
+                stack.callback(source.close)
+            rows = checked_stream(iter(source))
+            header = next(rows)
+            info = header["store_info"]
+            total = info["document_count"]
+            show_progress = output != "-" and total > 0 and sys.stderr.isatty()
+            dest.write("{\n")
+            for key in ("format", "version", "exported_at", "store_info"):
+                if key in header:
+                    dest.write(f"  {json.dumps(key)}: {json.dumps(header[key], ensure_ascii=False)},\n")
+            dest.write('  "documents": [\n')
+            for count, doc in enumerate(rows, 1):
+                if count > 1:
+                    dest.write(",\n")
+                dest.write("    " + json.dumps(doc, ensure_ascii=False))
+                if show_progress:
+                    _console_support._progress_bar(count, total, doc["id"], err=True)
+            dest.write("\n  ]\n}\n")
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Export failed: {exc}", err=True)
+        raise SystemExit(1) from exc
 
     if show_progress:
         # Clear the progress bar line before the final summary.
@@ -3110,11 +3106,32 @@ def data_export(
 
     if output != "-":
         typer.echo(
-            f"Exported {info['document_count']} documents "
+            f"Exported {info['document_count']} notes "
             f"({info['version_count']} versions, {info['part_count']} parts) "
             f"to {output}",
             err=True,
         )
+
+
+@contextmanager
+def _backup_output(output: str):
+    """An interrupted export must leave the previous backup intact."""
+    if output == "-":
+        yield sys.stdout
+        return
+    target = Path(output)
+    dest = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=target.parent, prefix=".keep-export-", delete=False,
+    )
+    pending = Path(dest.name)
+    try:
+        with dest:
+            yield dest
+            dest.flush()
+            os.fsync(dest.fileno())
+        os.replace(pending, target)
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 def _data_export_markdown(
@@ -3225,33 +3242,20 @@ def data_import(
             import_format = "json"
 
     data: dict | None = None
+    if import_format == "json":
+        try:
+            data = json.loads(sys.stdin.read() if p is None else p.read_text(encoding="utf-8"))
+            notes = validate_backup(data)
+        except (OSError, ValueError) as exc:
+            typer.echo(f"Import failed: {exc}", err=True)
+            raise SystemExit(1) from exc
     if mode == "replace":
-        if import_format == "json":
-            if file == "-":
-                data = json.loads(sys.stdin.read())
-            else:
-                assert p is not None
-                data = json.loads(p.read_text(encoding="utf-8"))
-            doc_count = len(data.get("documents", []))
-            if not typer.confirm(
-                f"This will delete all existing documents and import {doc_count} from {file}. Continue?"
-            ):
-                raise SystemExit(0)
-        else:
-            if not typer.confirm(
-                f"This will delete all existing documents and import markdown from {file}. Continue?"
-            ):
-                raise SystemExit(0)
+        source = f"{len(notes)} notes" if data is not None else "Markdown"
+        if not typer.confirm(f"This will delete all existing notes and import {source} from {file}. Continue?"):
+            raise SystemExit(0)
 
     if _cli_remote_active():
-        if import_format == "json":
-            if data is None:
-                if file == "-":
-                    data = json.loads(sys.stdin.read())
-                else:
-                    assert p is not None
-                    data = json.loads(p.read_text(encoding="utf-8"))
-        else:
+        if import_format == "md":
             if file == "-":
                 typer.echo("Error: markdown import does not support stdin", err=True)
                 raise SystemExit(1)
@@ -3274,18 +3278,22 @@ def data_import(
             finally:
                 if show_progress:
                     _clear_progress_line()
+            if mode == "replace" and not documents:
+                typer.echo("Import failed: no Markdown notes found", err=True)
+                raise SystemExit(1)
             data = {"format": "keep-export", "version": 1, "documents": documents}
+            validate_backup(data)
 
         assert data is not None
         payload = {
-            "format": data.get("format", "keep-export"),
+            "format": data["format"],
             "version": data.get("version", 1),
-            "documents": data.get("documents", []),
+            "documents": data["documents"],
             "mode": mode,
         }
         stats = _post(_get_port(), "/v1/import", payload)
         typer.echo(
-            f"Imported {stats['imported']} documents "
+            f"Imported {stats['imported']} notes "
             f"({stats['versions']} versions, {stats['parts']} parts), "
             f"skipped {stats['skipped']}. "
             f"Queued {stats['queued']} for hosted processing.",
@@ -3296,12 +3304,7 @@ def data_import(
     kp = _api.Keeper(store_path=_resolved_store_path() if _global_store else None)
     try:
         if import_format == "json":
-            if mode != "replace":
-                if file == "-":
-                    data = json.loads(sys.stdin.read())
-                else:
-                    assert p is not None
-                    data = json.loads(p.read_text(encoding="utf-8"))
+            assert data is not None
             stats = kp.import_data(data, mode=mode)
         else:
             if file == "-":
@@ -3323,11 +3326,14 @@ def data_import(
             finally:
                 if show_progress:
                     _clear_progress_line()
+    except (ValueError, RuntimeError) as exc:
+        typer.echo(f"Import failed: {exc}", err=True)
+        raise SystemExit(1) from exc
     finally:
         kp.close()
 
     typer.echo(
-        f"Imported {stats['imported']} documents "
+        f"Imported {stats['imported']} notes "
         f"({stats['versions']} versions, {stats['parts']} parts), "
         f"skipped {stats['skipped']}. "
         f"Queued {stats['queued']} for embedding.",

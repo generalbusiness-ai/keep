@@ -225,9 +225,8 @@ def _get_export_doc(
     doc_id: str,
 ) -> dict | None:
     """Return one export-shaped note dict from the current store."""
-    # Keep this shape aligned with Keeper.export_iter(). Incremental export
-    # needs one-note assembly without rescanning the whole store, so this is a
-    # deliberately duplicated single-note form of that export loop.
+    from .backup import export_note
+
     try:
         doc_coll = keeper._resolve_doc_collection()
         record = keeper._document_store.get(doc_coll, doc_id)
@@ -236,41 +235,11 @@ def _get_export_doc(
     if record is None:
         return None
 
-    doc_dict: dict = {
-        "id": record.id,
-        "summary": record.summary,
-        "tags": dict(record.tags),
-        "content_hash": record.content_hash,
-        "content_hash_full": record.content_hash_full,
-        "created_at": record.created_at,
-        "updated_at": record.updated_at,
-        "accessed_at": record.accessed_at,
-    }
-
-    versions = []
-    for vi in keeper._document_store.list_versions(doc_coll, doc_id, limit=10000):
-        versions.append({
-            "version": vi.version,
-            "summary": vi.summary,
-            "tags": dict(vi.tags),
-            "content_hash": vi.content_hash,
-            "created_at": vi.created_at,
-        })
-    if versions:
-        doc_dict["versions"] = versions
-
-    parts = []
-    for pi in keeper._document_store.list_parts(doc_coll, doc_id):
-        parts.append({
-            "part_num": pi.part_num,
-            "summary": pi.summary,
-            "tags": dict(pi.tags),
-            "created_at": pi.created_at,
-        })
-    if parts:
-        doc_dict["parts"] = parts
-
-    return doc_dict
+    return export_note(
+        record,
+        keeper._document_store.list_versions(doc_coll, doc_id, limit=0),
+        keeper._document_store.list_parts(doc_coll, doc_id),
+    )
 
 
 def _filter_inverse_edges(

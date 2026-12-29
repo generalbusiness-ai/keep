@@ -20,8 +20,10 @@ import sqlite3
 import threading
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -42,7 +44,7 @@ logger = logging.getLogger(__name__)
 
 
 # Schema version for migrations
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 DEFAULT_SQLITE_SLOW_MS = 1000.0
 DEFAULT_SQLITE_PROGRESS_MS = 5000.0
 # Chunk size for IN (?,...) queries over caller-supplied ID lists. SQLite's
@@ -781,6 +783,7 @@ class DocumentStore:
             (14, self._migrate_to_v14),
             (15, self._migrate_to_v15),
             (16, self._migrate_to_v16),
+            (17, self._migrate_to_v17),
         )
 
     def _migrate_to_v1(self) -> None:
@@ -1505,6 +1508,14 @@ class DocumentStore:
             ON edges (collection, inverse, source_id)
         """)
 
+    def _migrate_to_v17(self) -> None:
+        """A restore can outlive the process that commits the new notes."""
+        self._execute("""
+            CREATE TABLE IF NOT EXISTS pending_restores (
+                collection TEXT PRIMARY KEY, cutover TEXT NOT NULL
+            )
+        """)
+
     def _recover_malformed(self) -> None:
         """Attempt to recover a malformed SQLite database.
 
@@ -1620,6 +1631,11 @@ class DocumentStore:
         if row is None:
             return None
 
+        return self._document_record(row)
+
+    @staticmethod
+    def _document_record(row: sqlite3.Row) -> DocumentRecord:
+        """Keep single, batched and export reads lossless and identical."""
         return DocumentRecord(
             id=row["id"],
             collection=row["collection"],
@@ -2538,26 +2554,7 @@ class DocumentStore:
         Returns:
             DocumentRecord if found, None otherwise
         """
-        row = self._fetchone("""
-            SELECT id, collection, summary, tags_json, created_at, updated_at,
-                   content_hash, content_hash_full, accessed_at
-            FROM documents
-            WHERE id = ? AND collection = ?
-        """, (id, collection))
-        if row is None:
-            return None
-
-        return DocumentRecord(
-            id=row["id"],
-            collection=row["collection"],
-            summary=row["summary"],
-            tags=_load_tags_json(row["tags_json"], doc_id=row["id"], collection=row["collection"]),
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
-            content_hash=row["content_hash"],
-            content_hash_full=row["content_hash_full"],
-            accessed_at=row["accessed_at"],
-        )
+        return self._get_unlocked(collection, id)
 
     def get_version(
         self,
@@ -2678,11 +2675,15 @@ class DocumentStore:
         Returns versions grouped by document ID, newest archived first within
         each document.
         """
+        return self._read_versions(collection, ids, self._fetchall)
+
+    @staticmethod
+    def _read_versions(collection: str, ids: list[str], query: Callable) -> dict[str, list[VersionInfo]]:
         if not ids:
             return {}
 
         placeholders = ",".join("?" * len(ids))
-        rows = self._fetchall(f"""
+        rows = query(f"""
             SELECT id, version, summary, tags_json, content_hash, created_at
             FROM document_versions
             WHERE collection = ? AND id IN ({placeholders})
@@ -2877,22 +2878,14 @@ class DocumentStore:
             chunk = unique_ids[start:start + SQL_VAR_CHUNK]
             placeholders = ",".join("?" * len(chunk))
             cursor = self._execute(f"""
-                SELECT id, collection, summary, tags_json, created_at, updated_at, content_hash, accessed_at
+                SELECT id, collection, summary, tags_json, created_at, updated_at,
+                       content_hash, content_hash_full, accessed_at
                 FROM documents
                 WHERE collection = ? AND id IN ({placeholders})
             """, (collection, *chunk))
 
             for row in cursor:
-                results[row["id"]] = DocumentRecord(
-                    id=row["id"],
-                    collection=row["collection"],
-                    summary=row["summary"],
-                    tags=_load_tags_json(row["tags_json"]),
-                    created_at=row["created_at"],
-                    updated_at=row["updated_at"],
-                    content_hash=row["content_hash"],
-                    accessed_at=row["accessed_at"],
-                )
+                results[row["id"]] = self._document_record(row)
 
         return results
 
@@ -3800,11 +3793,15 @@ class DocumentStore:
         ids: list[str],
     ) -> dict[str, list[PartInfo]]:
         """List all parts for multiple documents, ordered by part number."""
+        return self._read_parts(collection, ids, self._fetchall)
+
+    @staticmethod
+    def _read_parts(collection: str, ids: list[str], query: Callable) -> dict[str, list[PartInfo]]:
         if not ids:
             return {}
 
         placeholders = ",".join("?" * len(ids))
-        rows = self._fetchall(f"""
+        rows = query(f"""
             SELECT id, part_num, summary, tags_json, created_at
             FROM document_parts
             WHERE collection = ? AND id IN ({placeholders})
@@ -4107,50 +4104,99 @@ class DocumentStore:
         return cursor.rowcount
     
     # -------------------------------------------------------------------------
+    # Bulk export and import
+    # -------------------------------------------------------------------------
+
+    def export_counts(
+        self, collection: str, *, include_system: bool, connection=None,
+    ) -> dict:
+        """Count only rows whose current note will appear in the export."""
+        conn = connection if connection is not None else self._conn
+        row = conn.execute("""
+            WITH included AS (
+                SELECT id FROM documents
+                WHERE collection = :collection AND (:include_system OR id NOT LIKE '.%')
+            )
+            SELECT
+                (SELECT count(*) FROM included) AS document_count,
+                (SELECT count(*) FROM document_versions JOIN included USING (id)
+                 WHERE collection = :collection) AS version_count,
+                (SELECT count(*) FROM document_parts JOIN included USING (id)
+                 WHERE collection = :collection) AS part_count
+        """, {"collection": collection, "include_system": include_system}).fetchone()
+        return {"collection": collection, **dict(row)}
+
+    @contextmanager
+    def export_snapshot(self, collection: str, *, include_system: bool):
+        """Pin one WAL read view, independent of the caller's normal connection.
+
+        The caller can write notes while consuming the iterator, even on the
+        same thread. Neither that write nor a paused client holds a write lock.
+        """
+        with closing(self._open_connection()) as conn:
+            conn.execute("BEGIN")
+            info = self.export_counts(collection, include_system=include_system, connection=conn)
+            yield info, self._export_records(conn, collection, include_system)
+
+    def _export_records(
+        self, conn: sqlite3.Connection, collection: str, include_system: bool,
+    ) -> Iterator[tuple[DocumentRecord, list[VersionInfo], list[PartInfo]]]:
+        # Keep insertion order for ties. The first note to claim a Markdown
+        # path keeps the unsuffixed filename on case-insensitive volumes.
+        cursor = conn.execute("""
+            SELECT * FROM documents
+            WHERE collection = ? AND (? OR id NOT LIKE '.%')
+            ORDER BY updated_at DESC, rowid
+        """, (collection, include_system))
+        while rows := cursor.fetchmany(200):
+            ids = [row["id"] for row in rows]
+            versions = self._read_versions(collection, ids, conn.execute)
+            parts = self._read_parts(collection, ids, conn.execute)
+            for row in rows:
+                yield (self._document_record(row), versions.get(row["id"], []),
+                       parts.get(row["id"], []))
+
     # Bulk Import
     # -------------------------------------------------------------------------
 
+    def _clear_collection_unlocked(self, collection: str) -> int:
+        """The caller owns the transaction, including all trigger writes."""
+        cursor = self._execute("DELETE FROM documents WHERE collection = ?", (collection,))
+        for table in ("document_versions", "document_parts", "version_edges", "edges", "edge_backfill"):
+            self._execute(f"DELETE FROM {table} WHERE collection = ?", (collection,))
+        return cursor.rowcount
+
     def delete_collection_all(self, collection: str) -> int:
-        """Delete all documents, versions, and parts in a collection.
-
-        Unlike delete_collection(), this also clears version history
-        and parts tables.
-
-        Args:
-            collection: Collection name
-
-        Returns:
-            Number of documents deleted
-        """
+        """Delete all notes, versions, parts and edges in a collection."""
         with self._lock:
-            had_stop = self.exists(collection, ".stop")
             self._execute("BEGIN IMMEDIATE")
             try:
-                cursor = self._execute(
-                    "DELETE FROM documents WHERE collection = ?", (collection,))
-                doc_count = cursor.rowcount
-                self._execute(
-                    "DELETE FROM document_versions WHERE collection = ?", (collection,))
-                self._execute(
-                    "DELETE FROM document_parts WHERE collection = ?", (collection,))
-                self._execute(
-                    "DELETE FROM version_edges WHERE collection = ?", (collection,))
-                self._execute(
-                    "DELETE FROM edges WHERE collection = ?", (collection,))
-                self._execute(
-                    "DELETE FROM edge_backfill WHERE collection = ?", (collection,))
+                count = self._clear_collection_unlocked(collection)
                 self._conn.commit()
-                if had_stop:
-                    self._stopwords = None
+                self._stopwords = None
+                return count
             except Exception:
                 self._conn.rollback()
                 raise
-        return doc_count
+
+    def pending_restore(self, collection: str) -> str | None:
+        """Return the boundary for discarding work from the previous store."""
+        row = self._fetchone("SELECT cutover FROM pending_restores WHERE collection = ?", (collection,))
+        return row[0] if row else None
+
+    def finish_restore(self, collection: str, cutover: str) -> None:
+        """Acknowledge only the restore whose index has been scheduled."""
+        self._execute_write(
+            "DELETE FROM pending_restores WHERE collection = ? AND cutover = ?",
+            (collection, cutover),
+        )
 
     def import_batch(
         self,
         collection: str,
         documents: list[dict],
+        *,
+        replace: bool = False,
     ) -> dict:
         """Bulk-insert documents with versions and parts in a single transaction.
 
@@ -4168,6 +4214,7 @@ class DocumentStore:
         Args:
             collection: Target collection name
             documents: List of document dicts in export format
+            replace: Switch the entire collection atomically and record index recovery.
 
         Returns:
             Dict with stats: {documents: int, versions: int, parts: int}
@@ -4179,6 +4226,8 @@ class DocumentStore:
         with self._lock:
             self._execute("BEGIN IMMEDIATE")
             try:
+                if replace:
+                    self._clear_collection_unlocked(collection)
                 touched_with_versions: set[str] = set()
                 for doc in documents:
                     tags_json = json.dumps(
@@ -4186,7 +4235,7 @@ class DocumentStore:
                         ensure_ascii=False,
                     )
                     self._execute("""
-                        INSERT OR REPLACE INTO documents
+                        INSERT INTO documents
                         (id, collection, summary, tags_json, created_at,
                          updated_at, content_hash, content_hash_full, accessed_at)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -4237,7 +4286,15 @@ class DocumentStore:
                         collection, source_id,
                     )
 
+                if replace:
+                    # The search index and work queues live outside this DB.
+                    # Make the obligation to rebuild them as durable as the notes.
+                    self._execute(
+                        "INSERT OR REPLACE INTO pending_restores VALUES (?, ?)",
+                        (collection, datetime.now(timezone.utc).isoformat()),
+                    )
                 self._conn.commit()
+                self._stopwords = None
             except Exception:
                 self._conn.rollback()
                 raise

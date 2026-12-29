@@ -510,6 +510,9 @@ def _delete_rel_path(root: Path, rel_path: Path) -> None:
 
 
 def _current_store_info(keeper: Keeper, *, include_system: bool) -> dict[str, Any]:
+    counts = getattr(getattr(keeper, "_document_store", None), "export_counts", None)
+    if callable(counts):
+        return counts(keeper._resolve_doc_collection(), include_system=include_system)
     it = keeper.export_iter(include_system=include_system)
     try:
         header = next(it)

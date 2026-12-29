@@ -55,6 +55,7 @@ from .analyzers import (
     extract_prompt_section,
 )
 from .backend import NullPendingQueue, create_stores
+from .backup import checked_notes, export_note, validate_backup
 from .config import load_or_create_config, save_config, StoreConfig, EmbeddingIdentity
 from .console_support import expand_prompt
 from .markdown_import import load_markdown_import
@@ -344,6 +345,14 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         # public state-doc surface.
         self._needs_sysdoc_migration = system_doc_migration_needed(self)
 
+        # Finish any committed replacement before serving reads, even when
+        # startup scans are deferred. The old search index may still exist.
+        pending_restore = getattr(self._document_store, "pending_restore", None)
+        if callable(pending_restore):
+            cutover = pending_restore(self._resolve_doc_collection())
+            if cutover:
+                self._finish_replacement(cutover)
+
         # If cosine migration fired (L2→cosine), auto-enqueue reindex
         if getattr(self._store, "migrated_to_cosine", False):
             logger.info("Cosine migration detected — enqueuing reindex")
@@ -594,6 +603,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         doc_coll: str,
         *,
         summary: str = "",
+        create_stubs: bool = True,
     ) -> None:
         """Upsert current edge rows and target labels without delete/backfill churn."""
         if id.startswith("."):
@@ -651,6 +661,11 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
                     )
                     continue
                 if target_id.startswith("."):
+                    continue
+                if not create_stubs:
+                    # A backup is authoritative about which notes exist.
+                    created = merged_tags.get("_created") or merged_tags.get("_updated") or utc_now()
+                    edges_to_add.append((id, key, target_id, inverse, created))
                     continue
                 _queue_target_name(target_id, target_label)
 
@@ -1329,7 +1344,6 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         result = migrate_system_documents(self, progress=progress)
         self._tagdoc_cache.clear()  # tagdocs may have changed
         self._cel_cache.clear()
-        self._cel_cache.clear()
         self._context_cache.clear()
         self._scan_tagdoc_backfills()
         return result
@@ -1665,13 +1679,17 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         """
         doc_coll = self._resolve_doc_collection()
         doc_ids = self._document_store.list_ids(doc_coll)
+        return self._enqueue_reindex_ids([i for i in doc_ids if not i.startswith(".")])
+
+    def _enqueue_reindex_ids(self, doc_ids: list[str], *, restore_links: bool = False) -> dict:
+        """Read the committed records, including full version and part history."""
+        doc_coll = self._resolve_doc_collection()
         enqueued = 0
         versions = 0
         parts = 0
         batch: list[tuple[str, str, str, str, dict | None]] = []
         BATCH_SIZE = 200
 
-        doc_ids = [doc_id for doc_id in doc_ids if not doc_id.startswith(".")]
         for i in range(0, len(doc_ids), BATCH_SIZE):
             chunk_ids = doc_ids[i:i + BATCH_SIZE]
             records = self._document_store.get_many(doc_coll, chunk_ids)
@@ -1682,6 +1700,10 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
                 record = records.get(doc_id)
                 if record is None:
                     continue
+                if restore_links:
+                    self._restore_current_edges_without_backfill(
+                        doc_id, record.tags, doc_coll, summary=record.summary, create_stubs=False,
+                    )
                 batch.append((doc_id, doc_coll, record.summary, "reindex",
                               {"tags": dict(record.tags)}))
                 enqueued += 1
@@ -1747,73 +1769,46 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             include_system: If False, skip system documents (dot-prefix IDs)
         """
         doc_coll = self._resolve_doc_collection()
-        doc_ids = self._document_store.list_ids(doc_coll)
+        store = self._document_store
+        snapshot = getattr(store, "export_snapshot", None)
+        if callable(snapshot):
+            with snapshot(doc_coll, include_system=include_system) as (info, records):
+                yield self._export_header(info)
+                for record, versions, parts in records:
+                    yield export_note(record, versions, parts)
+            return
 
-        if not include_system:
-            doc_ids = [d for d in doc_ids if not d.startswith(".")]
+        # Pluggable stores may not yet provide snapshots. Check their totals
+        # before declaring the export complete.
+        ids = [i for i in store.list_ids(doc_coll) if include_system or not i.startswith(".")]
+        info = {
+            "collection": doc_coll,
+            "document_count": len(ids),
+            "version_count": sum(store.version_count(doc_coll, i) for i in ids),
+            "part_count": sum(store.part_count(doc_coll, i) for i in ids),
+        }
+        yield self._export_header(info)
 
-        # Header with document count; version/part counts filled per-document
-        # as we stream (header store_info is best-effort for streaming)
-        yield {
+        def notes():
+            for start in range(0, len(ids), 200):
+                chunk = ids[start:start + 200]
+                records = store.get_many(doc_coll, chunk)
+                versions = store.list_versions_many(doc_coll, chunk)
+                parts = store.list_parts_many(doc_coll, chunk)
+                for note_id in chunk:
+                    if note_id in records:
+                        yield export_note(records[note_id], versions.get(note_id), parts.get(note_id))
+
+        yield from checked_notes(notes(), info)
+
+    @staticmethod
+    def _export_header(info: dict) -> dict:
+        return {
             "format": "keep-export",
             "version": 3,
             "exported_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"),
-            "store_info": {
-                "document_count": len(doc_ids),
-                "version_count": sum(
-                    self._document_store.version_count(doc_coll, d)
-                    for d in doc_ids
-                ),
-                "part_count": sum(
-                    self._document_store.part_count(doc_coll, d)
-                    for d in doc_ids
-                ),
-                "collection": doc_coll,
-            },
+            "store_info": info,
         }
-
-        for doc_id in doc_ids:
-            record = self._document_store.get(doc_coll, doc_id)
-            if record is None:
-                continue
-
-            doc_dict: dict = {
-                "id": record.id,
-                "summary": record.summary,
-                "tags": dict(record.tags),
-                "content_hash": record.content_hash,
-                "content_hash_full": record.content_hash_full,
-                "created_at": record.created_at,
-                "updated_at": record.updated_at,
-                "accessed_at": record.accessed_at,
-            }
-
-            # Versions — inline within the document dict
-            versions = []
-            for vi in self._document_store.list_versions(doc_coll, doc_id, limit=10000):
-                versions.append({
-                    "version": vi.version,
-                    "summary": vi.summary,
-                    "tags": dict(vi.tags),
-                    "content_hash": vi.content_hash,
-                    "created_at": vi.created_at,
-                })
-            if versions:
-                doc_dict["versions"] = versions
-
-            # Parts — inline within the document dict
-            parts = []
-            for pi in self._document_store.list_parts(doc_coll, doc_id):
-                parts.append({
-                    "part_num": pi.part_num,
-                    "summary": pi.summary,
-                    "tags": dict(pi.tags),
-                    "created_at": pi.created_at,
-                })
-            if parts:
-                doc_dict["parts"] = parts
-
-            yield doc_dict
 
     def export_data(self, *, include_system: bool = True) -> dict:
         """Export all documents, versions, and parts as a single dict.
@@ -1948,14 +1943,7 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         Returns:
             Dict with stats: {imported, skipped, versions, parts, queued}
         """
-        if data.get("format") != "keep-export":
-            raise ValueError("Invalid export format (expected 'keep-export')")
-        if data.get("version", 0) > 3:
-            raise ValueError(
-                f"Export format version {data['version']} is not supported "
-                f"(this version supports up to 3)"
-            )
-        return self._import_documents(data.get("documents", []), mode=mode)
+        return self._import_documents(validate_backup(data), mode=mode)
 
     def _collect_import_edge_keys(self, documents: list[dict[str, Any]]) -> set[str]:
         """Return edge-tag keys declared either in the batch or existing store."""
@@ -2025,16 +2013,10 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         ref_map: dict[str, str] | None = None,
     ) -> dict:
         """Import already-parsed documents into the store."""
+        if mode not in ("merge", "replace"):
+            raise ValueError("Import mode must be 'merge' or 'replace'")
         doc_coll = self._resolve_doc_collection()
         incoming_edge_keys = self._collect_import_edge_keys(documents)
-
-        if mode == "replace":
-            self._document_store.delete_collection_all(doc_coll)
-            chroma_coll = self._resolve_chroma_collection()
-            try:
-                self._store.delete_collection(chroma_coll)
-            except Exception:
-                pass  # ChromaDB collection may not exist yet
 
         # In merge mode, get existing IDs to skip
         existing_ids: set[str] = set()
@@ -2092,49 +2074,32 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             else:
                 to_import.append(doc)
 
-        # Batch-insert all documents, versions, parts in one transaction
-        stats = self._document_store.import_batch(doc_coll, to_import)
+        # An older external store without atomic replacement must reject
+        # this call before any destructive operation takes place.
+        if mode == "replace":
+            stats = self._document_store.import_batch(doc_coll, to_import, replace=True)
+        else:
+            stats = self._document_store.import_batch(doc_coll, to_import)
+        self._tagdoc_cache.clear()
+        self._cel_cache.clear()
+        self._invalidate_ignore_cache()
+        self._context_cache.clear()
 
-        # Bulk-enqueue reindex tasks for all imported documents
-        queued = 0
-        for doc in to_import:
-            doc_id = doc["id"]
-            self._pending_queue.enqueue(
-                doc_id, doc_coll, doc.get("summary", ""),
-                task_type="reindex",
-                metadata={"tags": doc.get("tags", {})},
-            )
-            queued += 1
-
-            # Enqueue version reindex
-            for ver in doc.get("versions", []):
-                version_id = f"{doc_id}@v{ver['version']}"
-                self._pending_queue.enqueue(
-                    version_id, doc_coll, ver.get("summary", ""),
-                    task_type="reindex",
-                    metadata={
-                        "version": ver["version"],
-                        "base_id": doc_id,
-                        "tags": ver.get("tags", {}),
-                    },
-                )
-                queued += 1
-
-            for part in doc.get("parts", []):
-                summary = str(part.get("summary") or "")
-                if not summary:
-                    continue
-                part_id = f"{doc_id}@p{part['part_num']}"
-                self._pending_queue.enqueue(
-                    part_id, doc_coll, summary,
-                    task_type="reindex",
-                    metadata={
-                        "part_num": part["part_num"],
-                        "base_id": doc_id,
-                        "tags": part.get("tags", {}),
-                    },
-                )
-                queued += 1
+        if mode == "replace":
+            self._needs_sysdoc_migration = system_doc_migration_needed(self)
+            pending = getattr(self._document_store, "pending_restore", None)
+            cutover = pending(doc_coll) if callable(pending) else None
+            try:
+                queued = self._finish_replacement(cutover)
+            except Exception as exc:
+                raise RuntimeError(
+                    "Notes were replaced, but rebuilding search failed. "
+                    "Reopen the store to retry the rebuild."
+                ) from exc
+        else:
+            queued = sum(self._enqueue_reindex_ids(
+                [doc["id"] for doc in to_import], restore_links=True,
+            ).values())
 
         return {
             "imported": stats["documents"],
@@ -2143,6 +2108,26 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             "parts": stats["parts"],
             "queued": queued,
         }
+
+    def _finish_replacement(self, cutover: str | None) -> int:
+        """Idempotently retire old work, then schedule the committed notes."""
+        doc_coll = self._resolve_doc_collection()
+        if cutover:
+            discard = getattr(self._pending_queue, "discard_before", None)
+            if callable(discard):
+                discard(doc_coll, cutover)
+            supersede = getattr(self._get_work_queue(), "supersede_before", None)
+            if callable(supersede):
+                supersede(cutover)
+        chroma_coll = self._resolve_chroma_collection()
+        if chroma_coll in self._store.list_collections():
+            self._store.delete_collection(chroma_coll)
+        counts = self._enqueue_reindex_ids(
+            self._document_store.list_ids(doc_coll), restore_links=True,
+        )
+        if cutover:
+            self._document_store.finish_restore(doc_coll, cutover)
+        return sum(counts.values())
 
     def import_markdown(
         self,
@@ -2153,6 +2138,10 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
     ) -> dict:
         """Import one markdown file or a recursive markdown directory tree."""
         documents, ref_map = load_markdown_import(source, progress=progress)
+        if mode == "replace" and not documents:
+            raise ValueError("No Markdown notes found to replace the store")
+        for _ in checked_notes(documents, {}):
+            pass
         return self._import_documents(documents, mode=mode, ref_map=ref_map)
 
     @property

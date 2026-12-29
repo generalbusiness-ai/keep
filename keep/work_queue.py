@@ -522,6 +522,16 @@ class WorkQueue:
             ).fetchone()
             return row is not None
 
+    def supersede_before(self, cutover: str) -> int:
+        """Cancel outstanding jobs from before a committed replacement."""
+        with self._lock:
+            cursor = self._conn.execute("""
+                UPDATE continue_work SET status = 'superseded', updated_at = ?
+                WHERE status = 'requested' AND created_at <= ?
+            """, (self._now(), cutover))
+            self._conn.commit()
+            return cursor.rowcount
+
     def purge(self) -> int:
         """Delete all requested (unclaimed) work items. Returns count deleted."""
         with self._lock:

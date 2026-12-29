@@ -230,10 +230,14 @@ class _FakeHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/v1/export":
-            # Emit two ndjson rows so export_iter can be exercised.
+            # Serve the same stream header and record shape as the daemon.
+            dates = {"created_at": "2026-01-01", "updated_at": "2026-01-01"}
             rows = [
-                {"id": "export-item-1", "summary": "First export item", "tags": {}},
-                {"id": "export-item-2", "summary": "Second export item", "tags": {}},
+                {"format": "keep-export", "version": 3, "store_info": {
+                    "document_count": 2, "version_count": 0, "part_count": 0,
+                }},
+                {"id": "export-item-1", "summary": "First export item", "tags": {}, **dates},
+                {"id": "export-item-2", "summary": "Second export item", "tags": {}, **dates},
             ]
             encoded_lines = (json.dumps(r) + "\n" for r in rows)
             body = "".join(encoded_lines).encode()
@@ -529,9 +533,10 @@ def test_export_iter_streams_ndjson(keeper, fake_server):
     """export_iter() reads GET /v1/export as ndjson and yields item dicts."""
     rows = list(keeper.export_iter())
 
-    assert len(rows) == 2
-    assert rows[0]["id"] == "export-item-1"
-    assert rows[1]["id"] == "export-item-2"
+    assert len(rows) == 3
+    assert rows[0]["store_info"]["document_count"] == 2
+    assert rows[1]["id"] == "export-item-1"
+    assert rows[2]["id"] == "export-item-2"
 
     export_requests = [r for r in fake_server.requests if r["path"] == "/v1/export"]
     assert len(export_requests) == 1

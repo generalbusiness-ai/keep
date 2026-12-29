@@ -414,6 +414,10 @@ class DaemonRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             logger.debug("NDJSON stream closed by client")
+        finally:
+            close = getattr(rows, "close", None)
+            if close is not None:
+                close()
 
     def _read_body(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", 0))

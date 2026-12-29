@@ -16,7 +16,9 @@ keep data export ~/vault --sync --stop                 # Stop mirroring (keeps f
 keep data export --list                                # List active sync directories
 ```
 
-Exports all user documents, versions, and parts as JSON. **System documents (dot-prefix ids like `.tag/*`, `.meta/*`, `.now`) are excluded by default** — pass `--include-system` to include them. Embeddings are excluded (they are model-dependent and regenerated on import).
+The CLI exports all notes, versions, and parts as JSON. **System notes are excluded by default.** Use `--include-system` to back up tag definitions, custom prompts, `.now`, and other dot-prefixed notes. Keep regenerates model-dependent embeddings on import.
+
+Local JSON exports use one snapshot, even if you edit a note during the export. Keep checks the totals for notes, versions, and parts before it replaces an existing backup file. If you pipe an export to another command, check the exit status before using the output. A failed stream can leave partial JSON on stdout.
 
 ### Markdown mode (`--format md`)
 
@@ -167,7 +169,7 @@ keep daemon                    # Shows "Markdown mirrors active: N" when mirrors
 
 ```bash
 keep data import backup.json                 # Merge: skip existing IDs
-keep data import backup.json --mode replace  # Replace: clear store first (prompts for confirmation)
+keep data import backup.json --mode replace  # Replace the store after confirmation
 keep data import -                           # Read from stdin
 keep data import ~/vault --format md         # Recursive markdown import
 keep data import ~/vault                     # Auto-detect dir/.md as markdown
@@ -181,18 +183,22 @@ parts and archived versions when present.
 
 ### Import Modes
 
-- **merge** (default) — imports new documents, skips any with IDs that already exist in the target store
-- **replace** — deletes all existing documents first, then imports (requires confirmation)
+- **merge** (default) imports new notes and skips IDs already present.
+- **replace** prompts for confirmation and replaces all notes, including system notes. Back up custom system notes with `--include-system` before replacing the store.
+
+Keep checks the backup structure, IDs, timestamps, version and part numbers, and any declared totals. A missing `documents` array is an error. An explicit empty array can clear a store. An empty Markdown directory cannot.
+
+Local replacement runs in one transaction. A validation or database error leaves the previous notes intact. If indexing stops after the new notes are committed, reopening the store resumes the rebuild.
 
 ### After Import
 
-Imported documents, versions, and parts are queued for re-embedding. Run:
+Run the daemon to process queued embeddings for imported notes, versions, and parts.
 
 ```bash
 keep daemon     # Process embeddings in background
 ```
 
-Until embeddings are processed, imported documents are retrievable by ID (`keep get`) and visible in `keep list`, but won't appear in semantic search (`keep find`).
+You can use `keep get` and `keep list` immediately. Semantic search becomes available as indexing finishes.
 
 ## Export Format
 
@@ -202,9 +208,9 @@ Until embeddings are processed, imported documents are retrievable by ID (`keep 
   "version": 3,
   "exported_at": "2026-02-19T12:00:00",
   "store_info": {
-    "document_count": 42,
-    "version_count": 120,
-    "part_count": 15,
+    "document_count": 1,
+    "version_count": 1,
+    "part_count": 1,
     "collection": "default"
   },
   "documents": [
@@ -217,10 +223,10 @@ Until embeddings are processed, imported documents are retrievable by ID (`keep 
       "updated_at": "2026-02-01T14:22:00",
       "accessed_at": "2026-02-19T09:00:00",
       "versions": [
-        {"version": 1, "summary": "...", "tags": {}, "content_hash": "...", "created_at": "..."}
+        {"version": 1, "summary": "...", "tags": {}, "content_hash": "...", "created_at": "2026-01-15T10:30:00"}
       ],
       "parts": [
-        {"part_num": 1, "summary": "...", "tags": {}, "created_at": "..."}
+        {"part_num": 1, "summary": "...", "tags": {}, "created_at": "2026-02-01T14:22:00"}
       ]
     }
   ]
@@ -247,9 +253,8 @@ from keep import Keeper
 
 kp = Keeper()
 
-# Streaming export — yields header, then one dict per document.
-# Each document dict is self-contained: versions and parts are
-# included inline (not yielded separately).
+# Streaming export yields a header, then one dict per note.
+# Each note includes its versions and parts.
 for i, chunk in enumerate(kp.export_iter()):
     if i == 0:
         header = chunk   # {"format", "version", "exported_at", "store_info"}
@@ -257,12 +262,12 @@ for i, chunk in enumerate(kp.export_iter()):
         doc = chunk      # {"id", "summary", "tags", ..., "versions": [...], "parts": [...]}
 
 # Convenience: collect everything into a single dict (loads all into memory)
-data = kp.export_data()                          # All documents
+data = kp.export_data()                          # All notes
 data = kp.export_data(include_system=False)       # Skip system docs
 
 # Import
 stats = kp.import_data(data, mode="merge")        # Skip existing
-stats = kp.import_data(data, mode="replace")      # Clear first
+stats = kp.import_data(data, mode="replace")      # Replace the store
 stats = kp.import_markdown("~/vault", mode="merge")  # Recursive markdown import
 # stats = {"imported": 10, "skipped": 2, "versions": 5, "parts": 3, "queued": 10}
 ```

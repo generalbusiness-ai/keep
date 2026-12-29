@@ -1,0 +1,282 @@
+"""Backup, restore and interrupted I/O, exercised through public paths."""
+
+import json
+import sqlite3
+from contextlib import closing
+
+import httpx
+import pytest
+from typer.testing import CliRunner
+
+from keep import cli_app
+from keep.api import Keeper
+from keep.config import ProviderConfig, StoreConfig
+from keep.remote import RemoteKeeper
+from tests.test_data_export import _make_doc
+
+
+def payload(*notes):
+    return {"format": "keep-export", "version": 3, "documents": list(notes)}
+
+
+def read_ids(root):
+    """Observe committed notes independently of the API and the vector cache."""
+    file = root / "documents.db"
+    if not file.exists():
+        return []
+    with closing(sqlite3.connect(file)) as db:
+        return [row[0] for row in db.execute("SELECT id FROM documents WHERE id NOT LIKE '.%' ORDER BY id")]
+
+
+@pytest.mark.parametrize("bad", ["tag", "timestamp", "missing_document_array"])
+def test_failed_replace_preserves_existing_notes(settings, bad):
+    note = _make_doc("bad", "malformed")
+    incoming = payload(_make_doc("valid", "would be inserted first"), note)
+    if bad == "tag":
+        note["tags"] = {"bad!key": "x"}
+    elif bad == "timestamp":
+        del note["created_at"]
+    else:
+        del incoming["documents"]
+    with closing(Keeper(store_path=settings, defer_startup_maintenance=True)) as kp:
+        kp.import_data(payload(_make_doc("prior", "earlier")))
+        assert read_ids(settings) == ["prior"]
+        rejected = False
+        try:
+            kp.import_data(incoming, mode="replace")
+        except (ValueError, KeyError, TypeError):
+            rejected = True
+    assert (rejected, read_ids(settings)) == (True, ["prior"])
+
+
+def test_long_history_export_includes_every_version(keeper):
+    versions = [{"version": n, "summary": str(n), "created_at": "2026-12-01"} for n in range(1, 10002)]
+    keeper._document_store.import_batch(
+        keeper._resolve_doc_collection(), [_make_doc("journal", "current", versions=versions)]
+    )
+    data = keeper.export_data(include_system=False)
+    exported = data["documents"][0]["versions"]
+    assert data["store_info"]["version_count"] == 10001
+    assert (len(exported), min(v["version"] for v in exported)) == (10001, 1)
+
+
+HEADER = {
+    "format": "keep-export",
+    "version": 3,
+    "exported_at": "2026-01-02",
+    "store_info": {"document_count": 2, "version_count": 0, "part_count": 0},
+}
+
+
+def test_interrupted_export_preserves_last_good_file(tmp_path, monkeypatch):
+    output = tmp_path / "backup.json"
+    previous = json.dumps(payload(_make_doc("prior", "last good backup")))
+    output.write_text(previous)
+
+    class InterruptedSource:
+        closed = False
+
+        def export_iter(self, **options):
+            yield HEADER
+            yield _make_doc("first", "only the first of two")
+            raise OSError("simulated interrupted export")
+
+        def close(self):
+            self.closed = True
+
+    source = InterruptedSource()
+    monkeypatch.setattr(cli_app, "_get_export_host", lambda: source)
+    result = CliRunner().invoke(cli_app.app, ["data", "export", str(output)], catch_exceptions=True)
+    assert result.exit_code != 0
+    assert (output.read_text() == previous, source.closed) == (True, True)
+
+
+class Chunked(httpx.SyncByteStream):
+    """Force real streaming behavior, unlike a preloaded httpx response."""
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def __iter__(self):
+        for row in self.rows:
+            yield (json.dumps(row) + "\n").encode()
+
+
+def remote_export(path, content_type, rows):
+    cfg = StoreConfig(path=path, embedding=None, summarization=ProviderConfig("passthrough"))
+    with closing(RemoteKeeper("https://unused.invalid", "", config=cfg)) as remote:
+        remote._client.close()
+        remote._client = httpx.Client(
+            base_url="https://unused.invalid",
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(
+                    200,
+                    headers={"Content-Type": content_type},
+                    stream=Chunked(rows),
+                )
+            ),
+        )
+        return remote.export_data()
+
+
+def test_streamed_json_fallback_loads_body(tmp_path):
+    notes = [_make_doc("one", "1"), _make_doc("two", "2")]
+    data = remote_export(tmp_path, "application/json", [{**HEADER, "documents": notes}])
+    assert data["documents"] == notes
+
+
+def test_complete_ndjson_loads_both_notes(tmp_path):
+    notes = [_make_doc("one", "1"), _make_doc("two", "2")]
+    data = remote_export(tmp_path, "application/x-ndjson", [HEADER, *notes])
+    assert data["documents"] == notes
+
+
+def test_short_ndjson_is_rejected(tmp_path):
+    with pytest.raises((ValueError, RuntimeError, httpx.StreamError)):
+        remote_export(tmp_path, "application/x-ndjson", [HEADER, _make_doc("one", "1")])
+
+
+@pytest.mark.parametrize("error", [
+    "duplicate", "bad_date", "bad_id", "duplicate_version", "negative_part",
+    "count", "version_count", "part_count", "missing_summary",
+])
+def test_bad_backup_cannot_replace_notes(keeper, error):
+    doc = _make_doc("new", "incoming")
+    incoming = payload(doc)
+    if error == "duplicate":
+        incoming["documents"].append(doc.copy())
+    elif error == "bad_date":
+        doc["updated_at"] = "yesterday"
+    elif error == "bad_id":
+        doc["id"] = " "
+    elif error == "duplicate_version":
+        doc["versions"] = [{"version": 1, "summary": "", "created_at": "2026-01-01"}] * 2
+    elif error == "negative_part":
+        doc["parts"] = [{"part_num": -1, "summary": "", "created_at": "2026-01-01"}]
+    elif error == "missing_summary":
+        del doc["summary"]
+    else:
+        incoming["store_info"] = {"document_count" if error == "count" else error: 3}
+    keeper.put("keep this", id="prior")
+    before = keeper.export_data(include_system=False)
+    with pytest.raises(ValueError):
+        keeper.import_data(incoming, mode="replace")
+    assert keeper.export_data(include_system=False)["documents"] == before["documents"]
+    assert keeper._store.get(keeper._resolve_chroma_collection(), "prior").summary == "keep this"
+
+
+def test_insert_failure_rolls_back_deletion_history_and_outbox(keeper):
+    keeper.put("first", id="prior")
+    keeper.put("second", id="prior")
+    db = keeper._document_store
+    db._conn.execute("""
+        CREATE TEMP TRIGGER fail_insert BEFORE INSERT ON documents WHEN new.id = 'fail'
+        BEGIN SELECT RAISE(ABORT, 'injected failure'); END
+    """)
+    before = keeper.export_data()
+    depth = db.sync_outbox_depth()
+    queue = keeper._pending_queue.list_pending()
+    with pytest.raises(sqlite3.IntegrityError, match="injected failure"):
+        keeper.import_data(payload(_make_doc("ok", "first"), _make_doc("fail", "next")), mode="replace")
+    assert keeper.export_data()["documents"] == before["documents"]
+    assert db.sync_outbox_depth() == depth
+    assert keeper._pending_queue.list_pending() == queue
+    assert db.pending_restore("default") is None
+
+
+def test_restore_recovers_interrupted_indexing(settings, monkeypatch):
+    with closing(Keeper(settings, defer_startup_maintenance=True)) as kp:
+        kp.import_data(payload(_make_doc("old", "prior")))
+        kp._get_work_queue().enqueue("obsolete", {"id": "old"})
+
+        def interrupt(_):
+            raise OSError("queue offline")
+
+        monkeypatch.setattr(kp._pending_queue, "enqueue_batch", interrupt)
+        with pytest.raises(RuntimeError, match="Notes were replaced"):
+            kp.import_data(payload(_make_doc("new", "restored")), mode="replace")
+        assert kp._document_store.pending_restore("default")
+        assert read_ids(settings) == ["new"]
+        # This work was queued after the commit and must survive recovery.
+        kp._pending_queue.enqueue("latest", "default", "post-restore")
+
+    with closing(Keeper(settings, defer_startup_maintenance=True)) as reopened:
+        assert reopened._document_store.pending_restore("default") is None
+        queued = {row["work_id"] for row in reopened._pending_queue.list_pending()}
+        assert {"new", "latest"} <= queued
+        assert "old" not in queued
+        assert reopened._get_work_queue().count() == 0
+
+
+def test_export_snapshot_is_independent_of_later_writes(keeper):
+    keeper.put("initial", id="one")
+    rows = keeper.export_iter(include_system=False)
+    assert next(rows)["store_info"]["document_count"] == 1
+    keeper.put("revised", id="one")
+    keeper.put("new", id="two")
+    assert [(n["id"], n["summary"]) for n in rows] == [("one", "initial")]
+    assert keeper.get("one").summary == "revised"
+
+
+def test_round_trip_preserves_hashes_versions_parts_and_labels(keeper):
+    doc = _make_doc("one", "current", tags={"topic": ["blue", "red"]}, versions=[
+        {"version": 4, "summary": "former", "tags": {}, "created_at": "2026-01-01"},
+    ], parts=[{"part_num": 1, "summary": "a part", "tags": {}, "created_at": "2026-01-02"}])
+    doc.update(content_hash="short", content_hash_full="full")
+    keeper.import_data(payload(doc))
+    backup = keeper.export_data(include_system=False)
+    assert backup["documents"][0]["content_hash_full"] == "full"
+    keeper.import_data(payload(), mode="replace")
+    assert keeper.export_data(include_system=False)["documents"] == []
+    assert keeper.import_data(backup, mode="replace")["queued"] == 3
+    assert keeper.export_data(include_system=False)["documents"] == backup["documents"]
+
+
+def test_export_queries_grow_by_batch(keeper, monkeypatch):
+    db = keeper._document_store
+    db.import_batch("default", [_make_doc(str(i), "test") for i in range(401)])
+    statements = []
+    open_conn = db._open_connection
+
+    def traced_open():
+        conn = open_conn()
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(db, "_open_connection", traced_open)
+    assert len(keeper.export_data(include_system=False)["documents"]) == 401
+    reads = [s for s in statements if s.lstrip().upper().startswith(("SELECT", "WITH"))]
+    assert len(reads) <= 8  # one count, one note cursor, two queries per batch
+
+
+@pytest.mark.parametrize("target", ["file", "stdout"])
+def test_cli_rejects_clean_but_short_stream(tmp_path, monkeypatch, target):
+    class ShortStream:
+        def export_iter(self, **options):
+            yield HEADER
+            yield _make_doc("one", "not enough")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cli_app, "_get_export_host", ShortStream)
+    output = tmp_path / "notes.json"
+    output.write_text("previous")
+    result = CliRunner().invoke(
+        cli_app.app, ["data", "export", str(output) if target == "file" else "-"],
+    )
+    assert result.exit_code == 1
+    assert "Incomplete export" in result.stderr
+    assert output.read_text() == "previous"
+    assert not list(tmp_path.glob(".keep-export-*"))
+
+
+def test_cli_checks_invalid_replacement_after_confirmation(settings, tmp_path):
+    with closing(Keeper(settings, defer_startup_maintenance=True)) as kp:
+        kp.import_data(payload(_make_doc("prior", "keep")))
+    path = tmp_path / "backup.json"
+    path.write_text(json.dumps(payload(_make_doc("bad", "error", tags={"bad!key": "x"}))))
+    result = CliRunner().invoke(cli_app.app, ["data", "import", str(path), "-m", "replace"], input="y\n")
+    assert result.exit_code == 1
+    assert "bad!key" in result.stderr
+    assert read_ids(settings) == ["prior"]

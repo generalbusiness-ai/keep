@@ -334,30 +334,28 @@ class RemoteKeeper:
                 "GET", "/v1/export", resp.status_code,
                 int((time.monotonic() - start) * 1000),
             )
+            if not resp.is_success:
+                resp.read()
             self._raise_for_status(resp)
             content_type = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            from .backup import checked_stream, validate_backup
+
             if content_type == "application/x-ndjson":
-                for line in resp.iter_lines():
-                    if not line:
-                        continue
-                    row = json.loads(line)
-                    if isinstance(row, dict):
-                        yield row
+                yield from checked_stream(json.loads(line) for line in resp.iter_lines() if line.strip())
                 return
 
+            # The legacy endpoint returns a single JSON value. httpx leaves
+            # its body unread inside stream(), even for application/json.
+            resp.read()
             data = resp.json()
-            if not isinstance(data, dict):
-                raise ValueError(f"Expected dict export payload, got {type(data).__name__}")
-            header = {
-                "format": data.get("format"),
-                "version": data.get("version"),
-                "exported_at": data.get("exported_at"),
-                "store_info": data.get("store_info", {}),
-            }
+            notes = validate_backup(data)
+            header = {k: v for k, v in data.items() if k != "documents"}
+            info = header.setdefault("store_info", {})
+            info.setdefault("document_count", len(notes))
+            info.setdefault("version_count", sum(len(n.get("versions", [])) for n in notes))
+            info.setdefault("part_count", sum(len(n.get("parts", [])) for n in notes))
             yield header
-            for doc in data.get("documents", []):
-                if isinstance(doc, dict):
-                    yield doc
+            yield from notes
 
     def export_data(self, *, include_system: bool = True) -> dict:
         it = self.export_iter(include_system=include_system)

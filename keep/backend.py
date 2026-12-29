@@ -46,6 +46,9 @@ class NullPendingQueue:
     ) -> None:
         pass
 
+    def enqueue_batch(self, items: list) -> int:
+        return 0
+
     def dequeue(self, limit: int = 10) -> list:
         return []
 

@@ -728,6 +728,16 @@ class PendingSummaryQueue:
             delegated_at=row[7],
         )
 
+    def discard_before(self, collection: str, cutover: str) -> int:
+        """Invalidate queued and claimed work belonging to a replaced store."""
+        with self._lock:
+            cursor = self._conn.execute(
+                "DELETE FROM pending_summaries WHERE collection = ? AND queued_at <= ?",
+                (collection, cutover),
+            )
+            self._conn.commit()
+            return cursor.rowcount
+
     def clear(self) -> int:
         """Clear all pending items. Returns count of items cleared."""
         with self._lock:
