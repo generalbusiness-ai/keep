@@ -2030,6 +2030,16 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         if mode not in ("merge", "replace"):
             raise ValueError("Import mode must be 'merge' or 'replace'")
         doc_coll = self._resolve_doc_collection()
+        # Normalize before merge filtering. Work on new records so failed
+        # validation cannot rewrite the caller's backup or its sidecars.
+        documents = [
+            dict(
+                doc, id=normalize_id(doc["id"]),
+                versions=[dict(v) for v in doc.get("versions", [])],
+                parts=[dict(p) for p in doc.get("parts", [])],
+            )
+            for doc in documents
+        ]
         incoming_edge_keys = self._collect_import_edge_keys(documents)
 
         # In merge mode, get existing IDs to skip

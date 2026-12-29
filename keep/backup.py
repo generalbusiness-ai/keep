@@ -4,7 +4,7 @@ from collections.abc import Iterable, Iterator
 from datetime import datetime
 from typing import Any
 
-from .types import validate_id
+from .types import is_part_id, normalize_id
 
 
 def export_note(record, versions, parts) -> dict[str, Any]:
@@ -91,10 +91,14 @@ def checked_notes(notes: Iterable[dict], info: dict) -> Iterator[dict]:
         note_id = note.get("id") if isinstance(note, dict) else None
         if not isinstance(note_id, str) or not note_id.strip():
             raise ValueError("Invalid or missing note ID in export")
-        validate_id(note_id)
-        if note_id in seen:
+        # Use the same identity as get/put. Distinct byte strings can
+        # normalize to the same URI or Unicode note ID.
+        canonical = normalize_id(note_id)
+        if is_part_id(canonical):
+            raise ValueError(f"A part cannot be a standalone note: {note_id}")
+        if canonical in seen:
             raise ValueError(f"Duplicate note ID in export: {note_id}")
-        seen.add(note_id)
+        seen.add(canonical)
         _check_record(note, note_id, head=True)
         counts["document_count"] += 1
         for group, field, key in (

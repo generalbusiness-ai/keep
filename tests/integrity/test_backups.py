@@ -137,7 +137,7 @@ def test_short_ndjson_is_rejected(tmp_path):
 
 
 @pytest.mark.parametrize("error", [
-    "duplicate", "bad_date", "bad_id", "duplicate_version", "negative_part",
+    "duplicate", "equivalent_ids", "part_as_head", "bad_date", "bad_id", "duplicate_version", "negative_part",
     "count", "version_count", "part_count", "missing_summary",
 ])
 def test_bad_backup_cannot_replace_notes(keeper, error):
@@ -145,6 +145,11 @@ def test_bad_backup_cannot_replace_notes(keeper, error):
     incoming = payload(doc)
     if error == "duplicate":
         incoming["documents"].append(doc.copy())
+    elif error == "equivalent_ids":
+        doc["id"] = "caf\u00e9"
+        incoming["documents"].append(dict(doc, id="cafe\u0301"))
+    elif error == "part_as_head":
+        doc["id"] = "parent@P{1}"
     elif error == "bad_date":
         doc["updated_at"] = "yesterday"
     elif error == "bad_id":
@@ -280,3 +285,11 @@ def test_cli_checks_invalid_replacement_after_confirmation(settings, tmp_path):
     assert result.exit_code == 1
     assert "bad!key" in result.stderr
     assert read_ids(settings) == ["prior"]
+
+
+def test_merge_normalizes_ids_before_checking_existing_notes(keeper):
+    keeper.put("existing", id="caf\u00e9")
+    stats = keeper.import_data(payload(_make_doc("cafe\u0301", "from backup")), mode="merge")
+    assert stats["skipped"] == 1
+    assert stats["imported"] == 0
+    assert keeper.get("caf\u00e9").summary == "existing"

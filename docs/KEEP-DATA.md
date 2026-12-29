@@ -188,7 +188,7 @@ parts and archived versions when present.
 - **merge** (default) imports new notes and skips IDs already present.
 - **replace** prompts for confirmation and replaces all notes, including system notes. Back up custom system notes with `--include-system` before replacing the store.
 
-Keep checks the backup structure, IDs, timestamps, version and part numbers, and any declared totals. A missing `documents` array is an error. An explicit empty array can clear a store. An empty Markdown directory cannot.
+Keep checks the backup structure, IDs, timestamps, version and part numbers, and any declared totals. It applies the same Unicode and URI normalization as `keep get` before checking for duplicate or existing IDs. A backup with two IDs that resolve to the same note is rejected. Store parts under their parent note. A missing `documents` array is an error. An explicit empty array can clear a store. An empty Markdown directory cannot.
 
 Local replacement runs in one transaction. A validation or database error leaves the previous notes intact. If indexing stops after the new notes are committed, reopening the store resumes the rebuild.
 
