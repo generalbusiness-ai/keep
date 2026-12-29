@@ -82,7 +82,7 @@ Background work runs out-of-band on the daemon's queues.
 
 ### 1. Surface clients
 
-**[cli_app.py](keep/cli_app.py)** — Typer command app
+**[cli_app.py](../keep/cli_app.py)** — Typer command app
 - Most commands are HTTP calls to the daemon via `daemon_client.http_request`
 - A small set of commands stay local: setup, daemon control, MCP server, data
   import/export
@@ -96,7 +96,7 @@ daemon lifecycle, MCP stdio startup, bulk directory ingestion, and data
 import/export. Those commands may construct a local `Keeper` or use local graph
 helpers, but that is an explicit exception to the daemon-backed command path.
 
-**[mcp_surface.py](keep/mcp_surface.py) / [mcp.py](keep/mcp.py)** — shared MCP contract and stdio adapter
+**[mcp_surface.py](../keep/mcp_surface.py) / [mcp.py](../keep/mcp.py)** — shared MCP contract and stdio adapter
 - SDK v2 `MCPServer` with MCP 2026-07-28 and legacy 2025-11-25 negotiation
 - Three tools: `keep_flow`, `keep_prompt`, `keep_help`
 - Dynamic prompt exposure: prompt docs tagged with `mcp_prompt` become native
@@ -110,24 +110,24 @@ helpers, but that is an explicit exception to the daemon-backed command path.
 - Structured output: `keep_flow` and `keep_prompt` return `CallToolResult` with
   `structuredContent`; flow failures use MCP tool-error semantics
 
-**[langchain/](keep/langchain/)** — Framework adapters
+**[langchain/](../keep/langchain/)** — Framework adapters
 - `KeepStore` (LangGraph `BaseStore` adapter)
 - `KeepNotesToolkit` (LangChain tools)
 - `KeepNotesRetriever` (`BaseRetriever` with now-context)
 - `KeepNotesMiddleware` (LCEL runnable for auto-injection)
 - See the [LangChain section](#langchain--langgraph-integration) below.
 
-**[mcpb.py](keep/mcpb.py)** — Claude Desktop bundle
+**[mcpb.py](../keep/mcpb.py)** — Claude Desktop bundle
 - Builds the .mcpb archive consumed by Claude Desktop's MCP loader
 
 ### 2. Daemon layer
 
-**[daemon.py](keep/daemon.py)** — Daemon entry point
+**[daemon.py](../keep/daemon.py)** — Daemon entry point
 - Minimal `keepd --store PATH` or `python -m keep.daemon --store PATH` runner
 - Constructs a `Keeper` with `defer_startup_maintenance=True` and runs the
   pending-work daemon loop
 
-**[daemon_server.py](keep/daemon_server.py)** — HTTP query server
+**[daemon_server.py](../keep/daemon_server.py)** — HTTP query server
 - `DaemonServer` exposes the daemon HTTP API with the routes shown above
 - Auth: bearer token in `Authorization` header (random per daemon, persisted
   in `~/.keep/.processor.token`)
@@ -151,24 +151,25 @@ helpers, but that is an explicit exception to the daemon-backed command path.
   queries with low-cardinality attributes only; note content and raw SQL are
   intentionally omitted from trace attributes.
 
-**[daemon_client.py](keep/daemon_client.py)** — Daemon discovery and HTTP
+**[daemon_client.py](../keep/daemon_client.py)** — Daemon discovery and HTTP
 - `get_port()`: locate or auto-spawn the daemon for a store
 - `http_request()`: shared HTTP plumbing used by both CLI and MCP
 
-The CLI and MCP layers each have their own retry-on-disconnect logic so they
-can gracefully follow a daemon that has restarted on a new port.
+The CLI and MCP use the same discovery and retry policy. They can reconnect
+after a refused connection or a rejected token and retry safe reads. When a
+write might have committed, the caller must check the note before retrying.
 
 ### 3. Keeper (core API)
 
-**[api.py](keep/api.py)** — Main facade
+**[api.py](../keep/api.py)** — Main facade
 - `Keeper` is composed from four mixins for organizational reasons:
-  - `ProviderLifecycleMixin` ([_provider_lifecycle.py](keep/_provider_lifecycle.py))
+  - `ProviderLifecycleMixin` ([_provider_lifecycle.py](../keep/_provider_lifecycle.py))
     — lazy init with double-checked locking, GPU release helpers
-  - `BackgroundProcessingMixin` ([_background_processing.py](keep/_background_processing.py))
+  - `BackgroundProcessingMixin` ([_background_processing.py](../keep/_background_processing.py))
     — task dispatch, processing pipeline, process spawning
-  - `SearchAugmentationMixin` ([_search_augmentation.py](keep/_search_augmentation.py))
+  - `SearchAugmentationMixin` ([_search_augmentation.py](../keep/_search_augmentation.py))
     — deep-follow, recency decay, RRF fusion
-  - `ContextResolutionMixin` ([_context_resolution.py](keep/_context_resolution.py))
+  - `ContextResolutionMixin` ([_context_resolution.py](../keep/_context_resolution.py))
     — display-context assembly, prompt rendering, meta-doc resolution,
     similar-for-display
 - Coordinates providers and stores
@@ -176,7 +177,7 @@ can gracefully follow a daemon that has restarted on a new port.
 - Content-based embedding dedup (skips re-embedding when content matches an
   existing document)
 
-**[actions/](keep/actions/)** — Action implementations
+**[actions/](../keep/actions/)** — Action implementations
 A package of focused modules implementing user-visible operations behind
 `Keeper`/flows:
 
@@ -186,13 +187,13 @@ auto_tag    generate            put             resolve_stubs
 delete      get                 resolve_duplicates  stats
 describe    list_parts          resolve_edges   summarize
 extract_links list_versions     traverse        tag
-find        move                                 ...
+find        move                undo             ...
 ```
 
 Most are dispatched from state-doc flows; some are still called directly
 from `Keeper` methods during the migration to flows.
 
-**[protocol.py](keep/protocol.py)** — Abstract interfaces
+**[protocol.py](../keep/protocol.py)** — Abstract interfaces
 - `FlowHostProtocol`: minimal backend-neutral boundary (`run_flow` + `close`)
   — this is the stable semantic boundary shared by local and hosted stores
 - `KeeperProtocol` (extends `FlowHostProtocol`) — richer object API used
@@ -202,14 +203,14 @@ from `Keeper` methods during the migration to flows.
 - Enables pluggable backends (local SQLite/ChromaDB or remote
   PostgreSQL/pgvector)
 
-**[flow_client.py](keep/flow_client.py)** — Shared flow-backed wrappers
+**[flow_client.py](../keep/flow_client.py)** — Shared flow-backed wrappers
 - Convenience helpers (`get`, `put`, `find`, `tag`, `delete`, `move`, `now`)
   over `FlowHostProtocol.run_flow`
 - Used by both `Keeper` and `RemoteKeeper` — one semantic path for local and
   hosted
 - Parameter normalization and response coercion only; no semantic behavior
 
-**[remote.py](keep/remote.py)** — Remote client
+**[remote.py](../keep/remote.py)** — Remote client
 - HTTP client implementing `FlowHostProtocol`
 - Public methods delegate through `flow_client` wrappers, same as local
   `Keeper`
@@ -222,24 +223,24 @@ boundary. A "state" is a named YAML state-doc that declares rules,
 predicates, and actions. The runtime evaluates them and dispatches actions
 from `actions/` against the Keeper.
 
-**[state_doc.py](keep/state_doc.py)** — Loader, compiler, evaluator
+**[state_doc.py](../keep/state_doc.py)** — Loader, compiler, evaluator
 - Loads `.state/*` documents from the keep store
 - Compiles CEL predicates
 - Defines `AsyncActionEncountered` so a foreground flow can hand off to the
   background queue mid-evaluation
 
-**[state_doc_runtime.py](keep/state_doc_runtime.py)** — Synchronous runtime
+**[state_doc_runtime.py](../keep/state_doc_runtime.py)** — Synchronous runtime
 - Evaluates state docs with inline action execution
 - Used for the read/query path: query resolution, context assembly, deep find
 - Enforces a per-call tick budget
 
-**[system_docs.py](keep/system_docs.py) / [builtin_state_docs.py](keep/builtin_state_docs.py)**
+**[system_docs.py](../keep/system_docs.py) / [bundled state definitions](../keep/data/system/)**
 — System doc inventory
 - Bundled `.state/*`, `.tag/*`, `.prompt/*`, `.now`, etc., installed into the
   store on first use
 - IDs are stable, e.g. `_system:now → .now`, `_tag:act → .tag/act`
 
-**[flow_env.py](keep/flow_env.py)** — Local flow execution environment
+**[flow_env.py](../keep/flow_env.py)** — Local flow execution environment
 - `LocalFlowEnvironment` glues the runtime, action runner, and Keeper
   together for local execution
 
@@ -249,39 +250,39 @@ and continue on the background work queue.
 
 ### 5. Background work
 
-**[pending_summaries.py](keep/pending_summaries.py)** — Pending task queue
+**[pending_summaries.py](../keep/pending_summaries.py)** — Pending task queue
 - SQLite-backed (`pending_summaries.db`)
 - Deferred processing: `summarize`, `embed`, `reindex`, `ocr`, `analyze`
 - Atomic dequeue with PID claims; stale-claim recovery for crashed processors
 - Exponential backoff on failure (30s → 1h); dead-letter for exhausted retries
 
-**[work_queue.py](keep/work_queue.py) / [work_processor.py](keep/work_processor.py)**
+**[work_queue.py](../keep/work_queue.py) / [work_processor.py](../keep/work_processor.py)**
 — Direct work queue
 - Backed by the `continuation.db` SQLite file
 - Enqueue/claim/complete/fail semantics for write-side flow continuations
   that can't complete synchronously
 - Reuses the legacy `continue_work` table schema (hence the file name)
 
-**[processors.py](keep/processors.py)** — Content processing helpers
+**[processors.py](../keep/processors.py)** — Content processing helpers
 - Content hashing, text normalization, processing-pipeline glue used by both
   the synchronous and pending paths
 
-**[task_client.py](keep/task_client.py) / [task_workflows.py](keep/task_workflows.py)**
+**[task_client.py](../keep/task_client.py) / [task_workflows.py](../keep/task_workflows.py)**
 — Hosted task delegation
 - When `config.remote` is set, expensive processing can be delegated to the
   hosted backend rather than run locally
 - Initialized from `Keeper.__init__` when remote task delegation is configured
 
-**[planner_stats.py](keep/planner_stats.py)** — Flow discriminator priors
+**[planner_stats.py](../keep/planner_stats.py)** — Flow discriminator priors
 - Precomputed statistics for flow planning
 - Bootstrap rebuild is enqueued from `Keeper.__init__` when stats are missing
 
-**[recovery.py](keep/recovery.py)** — DB recovery
+**[recovery.py](../keep/recovery.py)** — DB recovery
 - Detects and handles malformed SQLite databases (used by `document_store.py`)
 
 ### 6. Storage backends
 
-**[document_store.py](keep/document_store.py)** — Document persistence (local)
+**[document_store.py](../keep/document_store.py)** — Document persistence (local)
 - `DocumentStore` wraps SQLite (`documents.db`)
 - Stores summaries, tags, timestamps, content hashes
 - Version history: archives previous versions on update
@@ -289,19 +290,26 @@ and continue on the background work queue.
 - Schema versioning + migrations (current `SCHEMA_VERSION = 14`)
 - FTS index for keyword fallback search
 
-**[store.py](keep/store.py)** — Vector persistence (local)
+**[backup.py](../keep/backup.py)** and **[markdown_mirrors.py](../keep/markdown_mirrors.py)**
+- JSON exports read a stable snapshot in batches. Replacement validates the
+  backup before committing the new notes, versions and parts together.
+- A pending restore marker lets the next opener finish index and link repairs.
+- Each Markdown mirror records its own cursor and outstanding changes. The
+  daemon saves those plans before acknowledging the shared events.
+
+**[store.py](../keep/store.py)** — Vector persistence (local)
 - `ChromaStore` wraps ChromaDB
 - Handles vector storage, similarity search, metadata queries
 - Versioned embeddings: `{id}@v{N}` for history
 - Part embeddings: `{id}@p{N}` for structural decomposition
 
-**[backend.py](keep/backend.py)** — Pluggable storage factory
+**[backend.py](../keep/backend.py)** — Pluggable storage factory
 - Creates store backends based on configuration
 - External backends register via the `keep.backends` entry point
 - Returns `StoreBundle` (doc store, vector store, pending queue, work queue,
   is_local flag)
 
-**[paths.py](keep/paths.py) / [config.py](keep/config.py)** — Paths and config
+**[paths.py](../keep/paths.py) / [config.py](../keep/config.py)** — Paths and config
 - `config.py` detects available providers (platform, API keys, Ollama),
   persists choices in `keep.toml`, and auto-creates on first use
 - `paths.py` resolves the store/config directories, honoring `KEEP_CONFIG`
@@ -456,11 +464,11 @@ Parts are produced by `analyze()` and stored as their own rows in
 `document_parts`, with vectors at `{id}@p{N}` in the vector store.
 
 #### Other provider modules
-- **[hermes/](keep/hermes/)** — Hermes provider package (alternative
+- **[hermes/](../keep/hermes/)** — Hermes provider package (alternative
   inference backend)
-- **[providers/embedding_cache.py](keep/providers/embedding_cache.py)** —
+- **[providers/embedding_cache.py](../keep/providers/embedding_cache.py)** —
   `CachingEmbeddingProvider` wrapper used by `ProviderLifecycleMixin`
-- **[providers/url_validation.py](keep/providers/url_validation.py)** —
+- **[providers/url_validation.py](../keep/providers/url_validation.py)** —
   shared URL validation for HTTP-based providers
 
 ---
@@ -617,7 +625,9 @@ content
 
 ### Delete / Revert
 
-`delete(id)` is a flat removal:
+The CLI uses the `undo` state for `keep del ID` and reserves permanent
+deletion for `keep del --permanent ID`. The `delete` state and
+`Keeper.delete(id)` still remove the entire note by default.
 
 ```
 delete(id)
@@ -749,11 +759,10 @@ layer:
 └─────────────────────────────────────────────────────────────┘
 ```
 
-`KeepStore` maps LangGraph's namespace/key model to keep's tag system via
-configurable `namespace_keys`. Namespace components become regular keep
-tags, visible to CLI and all query methods. Tag filtering is a **pre-filter
-on the vector search**, making tags suitable for data isolation (per-user,
-per-project). See [LANGCHAIN-INTEGRATION.md](LANGCHAIN-INTEGRATION.md).
+KeepStore records each LangGraph namespace and key in `_keep_address`.
+The configured `namespace_keys` also map components to regular tags.
+It checks the full namespace before pagination, including levels without
+tag names. See [LANGCHAIN-INTEGRATION.md](LANGCHAIN-INTEGRATION.md).
 
 ---
 
@@ -772,7 +781,7 @@ per-project). See [LANGCHAIN-INTEGRATION.md](LANGCHAIN-INTEGRATION.md).
 - Selected by name in the store config
 
 **New Store Backend**
-- Implement the protocols in [protocol.py](keep/protocol.py):
+- Implement the protocols in [protocol.py](../keep/protocol.py):
   `VectorStoreProtocol`, `DocumentStoreProtocol`, `PendingQueueProtocol`
 - Local: ChromaDB + SQLite (built-in)
 - Remote: PostgreSQL + pgvector (the keepmem package, registered via
@@ -787,5 +796,5 @@ per-project). See [LANGCHAIN-INTEGRATION.md](LANGCHAIN-INTEGRATION.md).
 
 **Framework Integration**
 - Implement adapters on top of the daemon HTTP API or the local Keeper
-- Current: LangChain/LangGraph ([keep/langchain/](keep/langchain/))
+- Current: LangChain/LangGraph ([keep/langchain/](../keep/langchain/))
 - Pattern: map framework concepts to keep tags + search

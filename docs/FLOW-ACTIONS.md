@@ -537,6 +537,6 @@ Actions are auto-discovered on startup. Use them in state docs with `do: my_acti
 
 ## See also
 
-- [FLOWS.md](use keep_help with topic="flows") — How flows work
-- [KEEP-FLOW.md](use keep_help with topic="keep-flow") — Running flows from CLI/MCP
-- [FLOW_STATE_DOCS.md](use keep_help with topic="flow_state_docs") — Built-in state doc reference
+- [FLOWS.md](FLOWS.md) — How flows work
+- [KEEP-FLOW.md](KEEP-FLOW.md) — Running flows from CLI/MCP
+- [FLOW_STATE_DOCS.md](FLOW_STATE_DOCS.md) — Built-in state doc reference

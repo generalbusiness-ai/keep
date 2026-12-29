@@ -118,7 +118,7 @@ Three tools:
 | `keep_prompt` | Render an agent prompt with context injected | read-only |
 | `keep_help` | Browse keep documentation | read-only |
 
-All operations (search, put, get, tag, delete, move, stats) go through `keep_flow` with named state docs. See [FLOW-ACTIONS.md](use keep_help with topic="flow-actions") for the full action reference.
+All operations (search, put, get, tag, delete, move, stats) go through `keep_flow` with named state docs. See [FLOW-ACTIONS.md](FLOW-ACTIONS.md) for the full action reference.
 
 Tool calls return both text content and typed `structuredContent`. A failed
 flow is an MCP tool error (`isError: true`), so clients do not have to parse an
@@ -182,7 +182,7 @@ since:  "P7D"
 scope:  "file:///path/to/dir*"     # constrain results to ID glob
 ```
 
-Returns the rendered prompt with placeholders expanded. Supports `{get}`, `{find}`, `{text}`, and `{binding_name}` placeholders (when the prompt doc has a `state` tag referencing a state doc flow). See [KEEP-PROMPT.md](use keep_help with topic="keep-prompt") for prompt details.
+Returns the rendered prompt with placeholders expanded. Supports `{get}`, `{find}`, `{text}`, and `{binding_name}` placeholders (when the prompt doc has a `state` tag referencing a state doc flow). See [KEEP-PROMPT.md](KEEP-PROMPT.md) for prompt details.
 
 ## MCP Prompts
 
@@ -232,7 +232,7 @@ agents sharing a store) is handled at the store layer.
 
 ## See Also
 
-- [FLOW-ACTIONS.md](use keep_help with topic="flow-actions") — Action reference for all operations
-- [KEEP-FLOW.md](use keep_help with topic="keep-flow") — Running, resuming, and steering flows
-- [KEEP-PROMPT.md](use keep_help with topic="keep-prompt") — Agent prompts with context injection
-- [AGENT-GUIDE.md](use keep_help with topic="agent-guide") — Working session patterns
+- [FLOW-ACTIONS.md](FLOW-ACTIONS.md) — Action reference for all operations
+- [KEEP-FLOW.md](KEEP-FLOW.md) — Running, resuming, and steering flows
+- [KEEP-PROMPT.md](KEEP-PROMPT.md) — Agent prompts with context injection
+- [AGENT-GUIDE.md](AGENT-GUIDE.md) — Working session patterns

@@ -237,6 +237,6 @@ equivalent of `--file` — pass inline YAML instead of a state name.
 
 ## See also
 
-- [FLOWS.md](use keep_help with topic="flows") — How flows work, state transitions, background processing
-- [FLOW-ACTIONS.md](use keep_help with topic="flow-actions") — Available actions reference
-- [FLOW_STATE_DOCS.md](use keep_help with topic="flow_state_docs") — Built-in state doc reference
+- [FLOWS.md](FLOWS.md) — How flows work, state transitions, background processing
+- [FLOW-ACTIONS.md](FLOW-ACTIONS.md) — Available actions reference
+- [FLOW_STATE_DOCS.md](FLOW_STATE_DOCS.md) — Built-in state doc reference

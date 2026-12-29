@@ -1,7 +1,7 @@
 # Markdown Sync Design
 
 Date: 2026-04-08
-Status: Draft
+Status: Implemented for local and remote mirrors. The v0.165.0 update adds independent local cursors and recovery of interrupted exports.
 
 ## Problem
 
@@ -563,10 +563,18 @@ rewrite only the notes reached through the dependency graph above.
 
 ### Current implementation notes
 
-The current codebase now has the correct trigger boundary and a first
-incremental dependency response.
+The daemon stores each mirror's cursor and pending changes in
+`markdown-mirrors.yaml` under the local configuration directory. The CLI
+resolves the output path in its own working directory and captures the
+source cursor before the initial export. A new registration can only retire
+events already covered by every enabled mirror. If events were compacted
+while the initial export ran, the daemon schedules a full rebuild.
 
-Specifically:
+During polling the daemon reads a bounded batch without deleting it, saves
+the plans and cursors atomically, and then acknowledges the rows. A restart
+can safely replay an unacknowledged batch or resume the saved plan. The
+same registry holds remote feed cursors. The daemon checks for concurrent
+registration changes before overwriting the registry.
 
 - `sync_outbox` is currently collection-agnostic at drain time. This is
   acceptable with today's effectively single-collection runtime, but true

@@ -146,7 +146,7 @@ keep_flow(state="tag", params={"id": "ID", "tags": {"status": "fulfilled"}})
 
 You should actively manage the list of open commitments. Fulfilled? Tag them.
 
-See [TAGGING.md](use keep_help with topic="tagging") for the full speech-act framework.
+See [TAGGING.md](TAGGING.md) for the full speech-act framework.
 
 ---
 
@@ -159,7 +159,7 @@ An item has:
 - Tags (`{key: value, ...}`)
 - Version history (previous versions archived automatically)
 
-The full original document is not stored. Summaries are contextual — tags shape how new items are understood. See [KEEP-PUT.md](use keep_help with topic="keep-put").
+The full original document is not stored. Summaries are contextual — tags shape how new items are understood. See [KEEP-PUT.md](KEEP-PUT.md).
 
 ### Item IDs
 
@@ -199,7 +199,7 @@ Bundled system docs provide patterns and conventions, accessible via `get`:
 
 ## See Also
 
-- [FLOW-ACTIONS.md](use keep_help with topic="flow-actions") — Action reference
-- [KEEP-FLOW.md](use keep_help with topic="keep-flow") — Running and steering flows
-- [REFERENCE.md](use keep_help with topic="reference") — CLI quick reference
-- [TAGGING.md](use keep_help with topic="tagging") — Tags, speech acts, project/topic
+- [FLOW-ACTIONS.md](FLOW-ACTIONS.md) — Action reference
+- [KEEP-FLOW.md](KEEP-FLOW.md) — Running and steering flows
+- [REFERENCE.md](REFERENCE.md) — CLI quick reference
+- [TAGGING.md](TAGGING.md) — Tags, speech acts, project/topic

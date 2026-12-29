@@ -732,3 +732,16 @@ class TestPutMultiValueTags:
         )
         assert result.returncode != 0
         assert "Did you mean" in result.stderr
+
+
+def test_help_topics_render_for_the_requesting_interface():
+    """Handwritten links must not hardcode one client's help instructions."""
+    from keep.help import doc_topics, get_help_topic
+
+    topics = doc_topics()
+    assert "agent-guide" in topics
+    for name in topics:
+        assert "(use keep_help with" not in get_help_topic(name, "cli"), name
+        assert "(run: keep help " not in get_help_topic(name, "mcp"), name
+    assert "(run: keep help tagging)" in get_help_topic("agent-guide", "cli")
+    assert '(use keep_help with topic="tagging")' in get_help_topic("agent-guide", "mcp")

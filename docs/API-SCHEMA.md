@@ -265,19 +265,20 @@ keep_flow(state="tag", params={"id": "%a1b2c3", "tags": {"topic": "auth", "obsol
 
 ---
 
+### undo (state doc)
+
+Remove one edit with `keep_flow(state="undo", params={"id": "journal"})`.
+If there is no history, this removes the note. Use a selector such as
+`journal@V{1}` to remove only the previous archived version. The result
+binding contains the removed ID in `deleted` and a boolean `reverted`.
+An invalid selector or a missing note produces an error.
+
 ### delete (state doc)
 
-Permanently delete an item and all its versions.
-
-| Parameter | Type | Required | Default | Description |
-|-----------|------|:--------:|---------|-------------|
-| `id` | string | yes | — | Item ID to delete |
-
-**Returns:** `"Deleted: %a1b2c3"` or `"Not found: %a1b2c3"`
-
-```json
-keep_flow(state="delete", params={"id": "%a1b2c3"})
-```
+Permanently delete a note and its versions with
+`keep_flow(state="delete", params={"id": "journal"})`. The result binding
+contains the removed ID in `deleted`, or `false` if the note was absent.
+Inspect the binding for errors before reporting success.
 
 ---
 
@@ -288,7 +289,7 @@ List recent items. Supports filtering by ID prefix, tags, and time range. This i
 | Parameter | Type | Required | Default | Description |
 |-----------|------|:--------:|---------|-------------|
 | `prefix` | string | no | none | ID prefix or glob pattern (e.g. `".tag/*"`) |
-| `tags` | `{str: str}` | no | none | Filter by tag key=value pairs |
+| `tags` | `{str: str or [str]}` | no | none | Require every tag value, including multiple values of one key |
 | `tag_keys` | `[str]` | no | none | Filter by presence of tag keys (any value) |
 | `since` | string | no | none | Time filter |
 | `until` | string | no | none | Time filter |
