@@ -15,9 +15,8 @@ What this gives you:
 1. **Semantic context assembly** — every agent turn, keep surfaces relevant
    memories: similar items, open commitments, learnings, edge relationships.
    The agent starts each turn knowing what matters, not just what's recent.
-2. **Continuous capture** — user and assistant messages are ingested as
-   versioned items after each turn. Background processing (summarize, analyze,
-   tag, link extraction) runs automatically.
+2. **Continuous capture** — Keep saves user and assistant messages as versions
+   of a session note. Background processing summarizes, analyzes and links them.
 3. **Inflection-aware reflection** — after each turn, keep detects topic shifts,
    commitments, and significant moments. When it finds one, it triggers the
    reflective practice in the background.
@@ -90,7 +89,10 @@ stage of the agent lifecycle:
 | **prepareSubagentSpawn** | Link child session to parent via tags, write spawn marker as first version of child item |
 | **onSubagentEnded** | Clean up tracking state (child session item persists) |
 
-The agent doesn't need to do anything — context flows in automatically.
+Capture counts include only writes that Keep confirms with a note ID. A
+failed or paused write leaves the count unchanged. If the connection drops
+before the reply, check the session note before retrying. The plugin
+reconnects for the next call and does not repeat an uncertain write.
 
 ### Practice Layer (agent-initiated)
 

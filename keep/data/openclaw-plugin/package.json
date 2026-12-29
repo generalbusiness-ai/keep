@@ -22,7 +22,7 @@
   "scripts": {
     "build": "node build.mjs",
     "prepublishOnly": "node build.mjs",
-    "test": "npx tsx --test src/index.test.ts",
+    "test": "node --test test.mjs",
     "clean": "rm -rf dist"
   },
   "devDependencies": {

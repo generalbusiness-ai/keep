@@ -32,7 +32,7 @@ function keepAvailable(): boolean {
 // ---------------------------------------------------------------------------
 
 /** Extract text from an AgentMessage content field (string or content blocks). */
-function extractText(content: unknown): string {
+export function extractText(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
     return content
@@ -47,18 +47,18 @@ function extractText(content: unknown): string {
 }
 
 /** Truncate text to a char limit, appending ellipsis if truncated. */
-function truncate(text: string, limit: number): string {
+export function truncate(text: string, limit: number): string {
   if (text.length <= limit) return text;
   return text.slice(0, limit) + "…";
 }
 
 /** Rough token estimate: ~4 chars per token. */
-function estimateTokens(text: string): number {
+export function estimateTokens(text: string): number {
   return Math.ceil(text.length / 4);
 }
 
 // Roles worth ingesting into the session trace.
-const INGEST_ROLES = new Set(["user", "assistant"]);
+export const INGEST_ROLES = new Set(["user", "assistant"]);
 
 // ---------------------------------------------------------------------------
 // Session identity helpers
@@ -68,7 +68,7 @@ const INGEST_ROLES = new Set(["user", "assistant"]);
  * Stable session identifier for keep items. Prefers sessionKey (structured,
  * persistent across restarts) over sessionId (opaque UUID, per-record).
  */
-function sessionItemId(params: { sessionKey?: string; sessionId: string }): string {
+export function sessionItemId(params: { sessionKey?: string; sessionId: string }): string {
   return params.sessionKey || params.sessionId;
 }
 
@@ -76,7 +76,7 @@ function sessionItemId(params: { sessionKey?: string; sessionId: string }): stri
  * Build tags for a session item. Always includes both identifiers when
  * available so items are queryable by either.
  */
-function sessionTags(params: {
+export function sessionTags(params: {
   sessionKey?: string;
   sessionId: string;
   extra?: Record<string, string>;
@@ -92,7 +92,7 @@ function sessionTags(params: {
  * Format a batch of messages into a single turn content block.
  * User and assistant messages are labeled; others are skipped.
  */
-function formatTurn(messages: any[], maxInlineLength: number): string {
+export function formatTurn(messages: any[], maxInlineLength: number): string {
   const parts: string[] = [];
   for (const msg of messages) {
     const role: string = msg.role || "unknown";
@@ -463,10 +463,12 @@ export default function register(api: any) {
                 },
               });
 
-              // State doc binding "results" contains { results: [...] }
-              const searchResults = result.data?.results?.results
-                || result.data?.results
-                || [];
+              // Distinguish an empty search from an interrupted or failed one.
+              const binding = result.data?.results as { results?: unknown; error?: string } | undefined;
+              const searchResults = Array.isArray(binding) ? binding : binding?.results;
+              if (result.status !== "done" || !Array.isArray(searchResults)) {
+                throw new Error(binding?.error || "Keep did not return search results");
+              }
 
               // Map keep results to memory_search shape
               const mapped = (searchResults as any[])
@@ -692,13 +694,10 @@ export default function register(api: any) {
           const content = `[${role}] ${truncate(text, maxInlineLength)}`;
           const itemId = sessionItemId(params);
 
-          await mcp.flow({
-            state: "put",
-            params: {
-              content,
-              id: itemId,
-              tags: sessionTags({ ...params, extra: { role, type: "conversation", source: "openclaw" } }),
-            },
+          await mcp.put({
+            content,
+            id: itemId,
+            tags: sessionTags({ ...params, extra: { role, type: "conversation", source: "openclaw" } }),
           });
 
           return { ingested: true };
@@ -736,13 +735,10 @@ export default function register(api: any) {
         const itemId = sessionItemId(params);
 
         try {
-          await mcp.flow({
-            state: "put",
-            params: {
-              content: turnContent,
-              id: itemId,
-              tags: sessionTags({ ...params, extra: { type: "conversation", source: "openclaw" } }),
-            },
+          await mcp.put({
+            content: turnContent,
+            id: itemId,
+            tags: sessionTags({ ...params, extra: { type: "conversation", source: "openclaw" } }),
           });
 
           // Count how many messages contributed to the turn
@@ -881,13 +877,10 @@ export default function register(api: any) {
           if (!text.trim()) continue;
           const content = `[${role}] ${truncate(text, maxInlineLength)}`;
           try {
-            await mcp.flow({
-              state: "put",
-              params: {
-                content,
-                id: itemId,
-                tags: sessionTags({ ...params, extra: { role, type: "conversation", source: "openclaw" } }),
-              },
+            await mcp.put({
+              content,
+              id: itemId,
+              tags: sessionTags({ ...params, extra: { role, type: "conversation", source: "openclaw" } }),
             });
           } catch (err: any) {
             api.logger?.warn(`[keep] afterTurn ingest error: ${err.message}`);
@@ -910,16 +903,13 @@ export default function register(api: any) {
         if (params.autoCompactionSummary) {
           const itemId = sessionItemId(params);
           mcp
-            .flow({
-              state: "put",
-              params: {
-                content: `[compaction] ${truncate(params.autoCompactionSummary, 2000)}`,
-                id: itemId,
-                tags: sessionTags({
-                  ...params,
-                  extra: { type: "compaction-summary" },
-                }),
-              },
+            .put({
+              content: `[compaction] ${truncate(params.autoCompactionSummary, 2000)}`,
+              id: itemId,
+              tags: sessionTags({
+                ...params,
+                extra: { type: "compaction-summary" },
+              }),
             })
             .catch((err: any) => {
               api.logger?.warn(
@@ -966,16 +956,13 @@ export default function register(api: any) {
 
         try {
           // Write spawn marker as first version of the child session item
-          await mcp.flow({
-            state: "put",
-            params: {
-              content: `Subagent spawned from ${params.parentSessionKey}`,
-              id: params.childSessionKey,
-              tags: {
-                session_key: params.childSessionKey,
-                parent_session: params.parentSessionKey,
-                type: "subagent-spawn",
-              },
+          await mcp.put({
+            content: `Subagent spawned from ${params.parentSessionKey}`,
+            id: params.childSessionKey,
+            tags: {
+              session_key: params.childSessionKey,
+              parent_session: params.parentSessionKey,
+              type: "subagent-spawn",
             },
           });
 
@@ -1040,7 +1027,7 @@ type InflectionSignal = {
   reason: string;
 };
 
-function detectInflection(messages: any[]): InflectionSignal {
+export function detectInflection(messages: any[]): InflectionSignal {
   for (const msg of messages) {
     if (msg.role !== "user") continue;
     const text = extractText(msg.content).toLowerCase();

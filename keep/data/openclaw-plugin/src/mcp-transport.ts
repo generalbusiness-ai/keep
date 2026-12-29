@@ -9,7 +9,7 @@
  *   callTool()   → invoke an MCP tool (with timeout)
  *   disconnect() → close transport, terminate process
  *
- * Auto-reconnects on transport error (process crash → respawn).
+ * Reconnects on the next request after a transport error.
  * All calls have timeouts to prevent hung agent turns.
  */
 
@@ -60,7 +60,8 @@ export type KeepFlowResult = {
   ticks: number;
   data?: Record<string, unknown>;
   cursor?: string;
-  text?: string;
+  rendered?: string;
+  tried_queries?: string[];
 };
 
 export type KeepPromptParams = {
@@ -152,7 +153,6 @@ export class KeepMcpTransport {
   private client: Client | null = null;
   private transport: StdioClientTransport | null = null;
   private connecting: Promise<void> | null = null;
-  private childPid: number | null = null;
   private logger: KeepLogger;
   private keepCommand: string;
 
@@ -167,14 +167,9 @@ export class KeepMcpTransport {
 
   /** Spawn `keep mcp` and connect the MCP client. */
   async connect(): Promise<void> {
-    if (this.client) return;
     if (this.connecting) return this.connecting;
-
-    this.connecting = withTimeout(
-      this._connect(),
-      CONNECT_TIMEOUT_MS,
-      "connect",
-    );
+    if (this.client) return;
+    this.connecting = this._connect();
     try {
       await this.connecting;
     } finally {
@@ -183,13 +178,6 @@ export class KeepMcpTransport {
   }
 
   private async _connect(): Promise<void> {
-    // Clean up orphaned process from a previous dead connection.
-    // Only disconnect if the client is already gone (connection dead).
-    // If client is live, connect() short-circuits before reaching here.
-    if (!this.client && (this.transport || this.childPid)) {
-      await this.disconnect();
-    }
-
     const launch = buildKeepMcpLaunch(this.keepCommand);
     this.logger.info(
       launch.args[0] === "--store"
@@ -199,7 +187,7 @@ export class KeepMcpTransport {
 
     this.transport = new StdioClientTransport(launch);
 
-    this.client = new Client(
+    const client = new Client(
       { name: "keep-openclaw-plugin", version: "0.164.0" },
       { capabilities: {} },
     );
@@ -220,9 +208,17 @@ export class KeepMcpTransport {
       this.logger.error(`keep mcp transport error: ${err}`);
     };
 
-    await this.client.connect(this.transport);
-    this.childPid = this.transport.pid ?? null;
-    this.logger.info(`Connected to keep mcp (pid=${this.childPid})`);
+    // Publish the client only after the handshake. Concurrent callers share
+    // the same connection attempt and never use a half-connected SDK client.
+    try {
+      await withTimeout(client.connect(thisTransport), CONNECT_TIMEOUT_MS, "connect");
+      if (this.transport !== thisTransport) throw new Error("keep mcp disconnected");
+      this.client = client;
+      this.logger.info(`Connected to keep mcp (pid=${thisTransport.pid})`);
+    } catch (error) {
+      if (this.transport === thisTransport) await this.disconnect();
+      throw error;
+    }
   }
 
   /** Ensure connected, reconnecting if needed. */
@@ -236,61 +232,31 @@ export class KeepMcpTransport {
     return this.client;
   }
 
-  /**
-   * Call a keep MCP tool with timeout.
-   * Auto-reconnects once on transport failure.
-   */
+  /** Connect before dispatch. Never repeat a write after losing its reply. */
   async callTool(
     name: string,
     args: Record<string, unknown>,
     timeoutMs: number = DEFAULT_CALL_TIMEOUT_MS,
   ): Promise<unknown> {
-    const doCall = async (client: Client): Promise<unknown> => {
-      const result = await client.callTool(
-        { name, arguments: args },
-        undefined,
-        { timeout: timeoutMs },
-      );
-      return this.extractResult(result);
-    };
-
-    let client: Client;
-    try {
-      client = await this.ensureConnected();
-    } catch (err) {
-      this.logger.error(`Failed to connect: ${err}`);
-      throw err;
-    }
-
-    try {
-      return await doCall(client);
-    } catch (err: any) {
-      // If transport died, try one reconnect
-      if (!this.client) {
-        this.logger.warn("Reconnecting after transport failure");
-        client = await this.ensureConnected();
-        return await doCall(client);
-      }
-      throw err;
-    }
-  }
-
-  /** Extract text/JSON from MCP tool result content blocks. */
-  private extractResult(result: any): unknown {
-    if (result.content && Array.isArray(result.content)) {
-      const textParts = result.content
-        .filter((c: any) => c.type === "text")
-        .map((c: any) => c.text);
-      if (textParts.length === 1) {
-        try {
-          return JSON.parse(textParts[0]);
-        } catch {
-          return textParts[0];
-        }
-      }
-      if (textParts.length > 1) {
-        return textParts.join("\n");
-      }
+    const client = await this.ensureConnected();
+    const result = await client.callTool(
+      { name, arguments: args },
+      undefined,
+      { timeout: timeoutMs },
+    );
+    const text = Array.isArray(result.content)
+      ? result.content
+          .filter((block: any) => block.type === "text" && typeof block.text === "string")
+          .map((block: any) => block.text)
+          .join("\n")
+      : "";
+    if (result.isError) throw new Error(text || `${name} failed`);
+    // Flow text can be a human-readable rendering of a stopped flow.
+    // The structured result carries its status, bindings and resume cursor.
+    if (name === "keep_prompt" && text) return text;
+    if (result.structuredContent != null) return result.structuredContent;
+    if (text) {
+      try { return JSON.parse(text); } catch { return text; }
     }
     return result;
   }
@@ -306,9 +272,25 @@ export class KeepMcpTransport {
     if (params.state_doc_yaml) args.state_doc_yaml = params.state_doc_yaml;
 
     // Pick timeout based on operation type
-    const timeout = this.timeoutForState(params.state);
+    const timeout = timeoutForState(params.state);
 
-    return (await this.callTool("keep_flow", args, timeout)) as KeepFlowResult;
+    const result = await this.callTool("keep_flow", args, timeout) as KeepFlowResult;
+    if (result?.status === "error" || result?.data?.error) {
+      throw new Error(String(result.data?.error || "keep flow failed"));
+    }
+    if (result?.status !== "done" && result?.status !== "stopped") {
+      throw new Error("Invalid keep flow response");
+    }
+    return result;
+  }
+
+  /** A completed sequence can still contain a failed or missing put action. */
+  async put(params: Record<string, unknown>): Promise<void> {
+    const result = await this.flow({ state: "put", params });
+    const stored = result.data?.stored as { id?: string; error?: unknown } | undefined;
+    if (result.status !== "done" || stored?.error || typeof stored?.id !== "string" || !stored.id.trim()) {
+      throw new Error(String(stored?.error || "Keep did not confirm storing the note"));
+    }
   }
 
   /** Render a keep prompt via MCP. */
@@ -333,65 +315,56 @@ export class KeepMcpTransport {
 
   /** Gracefully disconnect. */
   async disconnect(): Promise<void> {
-    const pid = this.childPid;
-    if (this.transport) {
-      this.logger.info("Disconnecting keep mcp");
-      try {
-        await this.transport.close();
-      } catch {
-        // ignore close errors
-      }
-    }
-    // Kill orphaned child process if transport.close() didn't reach it
-    if (pid) {
-      try { process.kill(pid, 0); process.kill(pid, "SIGTERM"); } catch {
-        // process already exited
-      }
-    }
+    const transport = this.transport;
     this.client = null;
     this.transport = null;
-    this.childPid = null;
+    if (transport) {
+      this.logger.info("Disconnecting keep mcp");
+      // The SDK owns and terminates its child process, including on timeout.
+      await transport.close().catch((err) => this.logger.warn(`Closing keep mcp: ${err}`));
+    }
   }
 
   /** Check if currently connected. */
   get connected(): boolean {
     return this.client !== null;
   }
+}
 
-  /** Select timeout based on the state doc being invoked. */
-  private timeoutForState(state?: string): number {
-    if (!state) return DEFAULT_CALL_TIMEOUT_MS;
+/** Select timeout based on the state doc being invoked. */
+export function timeoutForState(state?: string): number {
+  if (!state) return DEFAULT_CALL_TIMEOUT_MS;
 
-    switch (state) {
-      // Hot path — agent is waiting
-      case "get":
-      case "find-deep":
-      case "stats":
-        return ASSEMBLE_TIMEOUT_MS;
+  switch (state) {
+    // Hot path — agent is waiting
+    case "get":
+    case "find-deep":
+    case "stats":
+      return ASSEMBLE_TIMEOUT_MS;
 
-      // Memory search — single find but may need embedding cold start
-      case "memory-search":
-        return WRITE_CALL_TIMEOUT_MS;
+    // Memory search — single find but may need embedding cold start
+    case "memory-search":
+      return WRITE_CALL_TIMEOUT_MS;
 
-      // Write operations — may trigger background work
-      case "put":
-      case "tag":
-      case "move":
-      case "delete":
-        return WRITE_CALL_TIMEOUT_MS;
+    // Write operations — may trigger background work
+    case "put":
+    case "tag":
+    case "move":
+    case "delete":
+    case "undo":
+      return WRITE_CALL_TIMEOUT_MS;
 
-      // Multi-step query resolution
-      case "query-resolve":
-      case "query-branch":
-      case "query-explore":
-        return LONG_CALL_TIMEOUT_MS;
+    // Multi-step query resolution
+    case "query-resolve":
+    case "query-branch":
+    case "query-explore":
+      return LONG_CALL_TIMEOUT_MS;
 
-      // Compact / reflect
-      case "openclaw-compact":
-        return LONG_CALL_TIMEOUT_MS;
+    // Compact / reflect
+    case "openclaw-compact":
+      return LONG_CALL_TIMEOUT_MS;
 
-      default:
-        return DEFAULT_CALL_TIMEOUT_MS;
-    }
+    default:
+      return DEFAULT_CALL_TIMEOUT_MS;
   }
 }

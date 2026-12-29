@@ -1,159 +1,11 @@
-/**
- * Unit tests for keep OpenClaw plugin pure functions.
- *
- * Run: npx tsx --test src/index.test.ts
- * (from keep/data/openclaw-plugin/)
- */
-
+/** Production helpers and registered plugin behavior. Run with npm test. */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { buildKeepMcpLaunch } from "./mcp-transport.js";
-
-// ---------------------------------------------------------------------------
-// We can't import from the plugin directly (it calls execFileSync at module
-// level). Instead, extract the pure functions into this test and keep them
-// in sync. A future refactor could move them to a shared utils module.
-// ---------------------------------------------------------------------------
-
-// -- extractText (from index.ts) --
-
-function extractText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content
-      .filter((b: any) => b.type === "text" && typeof b.text === "string")
-      .map((b: any) => b.text)
-      .join("\n");
-  }
-  if (content && typeof content === "object") {
-    return JSON.stringify(content);
-  }
-  return "";
-}
-
-// -- truncate (from index.ts) --
-
-function truncate(text: string, limit: number): string {
-  if (text.length <= limit) return text;
-  return text.slice(0, limit) + "…";
-}
-
-// -- estimateTokens (from index.ts) --
-
-function estimateTokens(text: string): number {
-  return Math.ceil(text.length / 4);
-}
-
-// -- sessionItemId (from index.ts) --
-
-function sessionItemId(params: { sessionKey?: string; sessionId: string }): string {
-  return params.sessionKey || params.sessionId;
-}
-
-// -- sessionTags (from index.ts) --
-
-function sessionTags(params: {
-  sessionKey?: string;
-  sessionId: string;
-  extra?: Record<string, string>;
-}): Record<string, string> {
-  const tags: Record<string, string> = {};
-  if (params.sessionKey) tags.session_key = params.sessionKey;
-  tags.session_id = params.sessionId;
-  if (params.extra) Object.assign(tags, params.extra);
-  return tags;
-}
-
-// -- formatTurn (from index.ts) --
-
-const INGEST_ROLES = new Set(["user", "assistant"]);
-
-function formatTurn(messages: any[], maxInlineLength: number): string {
-  const parts: string[] = [];
-  for (const msg of messages) {
-    const role: string = msg.role || "unknown";
-    if (!INGEST_ROLES.has(role)) continue;
-
-    const text = extractText(msg.content);
-    if (!text.trim()) continue;
-
-    parts.push(`[${role}] ${truncate(text, maxInlineLength)}`);
-  }
-  return parts.join("\n\n");
-}
-
-// -- detectInflection (from index.ts) --
-
-type InflectionSignal = {
-  shouldReflect: boolean;
-  reason: string;
-};
-
-function detectInflection(messages: any[]): InflectionSignal {
-  for (const msg of messages) {
-    if (msg.role !== "user") continue;
-    const text = extractText(msg.content).toLowerCase();
-
-    if (
-      /\b(let'?s move on|that'?s done|moving on|next topic|switching to|wrapping up|let'?s wrap)\b/.test(
-        text,
-      )
-    ) {
-      return { shouldReflect: true, reason: "explicit-transition" };
-    }
-
-    if (
-      /\b(i'?ll do|let'?s do|we should|go ahead|ship it|merge it|deploy|let'?s build)\b/.test(
-        text,
-      )
-    ) {
-      return { shouldReflect: true, reason: "commitment" };
-    }
-  }
-
-  for (const msg of messages) {
-    if (msg.role !== "assistant") continue;
-    const text = extractText(msg.content);
-    if (text.length > 2000) {
-      return { shouldReflect: true, reason: "substantial-response" };
-    }
-  }
-
-  return { shouldReflect: false, reason: "" };
-}
-
-// -- timeoutForState (from mcp-transport.ts) --
-
-const ASSEMBLE_TIMEOUT_MS = 8_000;
-const WRITE_CALL_TIMEOUT_MS = 15_000;
-const LONG_CALL_TIMEOUT_MS = 30_000;
-const DEFAULT_CALL_TIMEOUT_MS = 10_000;
-
-function timeoutForState(state?: string): number {
-  if (!state) return DEFAULT_CALL_TIMEOUT_MS;
-  switch (state) {
-    case "get":
-    case "find-deep":
-    case "stats":
-      return ASSEMBLE_TIMEOUT_MS;
-    case "put":
-    case "tag":
-    case "move":
-    case "delete":
-      return WRITE_CALL_TIMEOUT_MS;
-    case "query-resolve":
-    case "query-branch":
-    case "query-explore":
-    case "openclaw-compact":
-      return LONG_CALL_TIMEOUT_MS;
-    default:
-      return DEFAULT_CALL_TIMEOUT_MS;
-  }
-}
-
-// ===========================================================================
-// Tests
-// ===========================================================================
+import register, {
+  INGEST_ROLES, detectInflection, estimateTokens, extractText,
+  formatTurn, sessionItemId, sessionTags, truncate,
+} from "./index.js";
+import { buildKeepMcpLaunch, KeepMcpTransport, timeoutForState } from "./mcp-transport.js";
 
 describe("extractText", () => {
   it("returns string content as-is", () => {
@@ -435,29 +287,110 @@ describe("timeoutForState", () => {
   });
 });
 
-describe("subagent lifecycle", () => {
-  it("prepareSubagentSpawn writes to child sessionKey as item id", () => {
-    // The child item id IS the childSessionKey — not `now`
-    const childKey = "agent:main:sub:task-abc";
-    const parentKey = "agent:main:webchat:direct:gw";
-    // Item id should be the child's key
-    assert.equal(childKey, "agent:main:sub:task-abc");
-    // Tags should include parent linkage
-    const expectedTags = {
-      session_key: childKey,
-      parent_session: parentKey,
-      type: "subagent-spawn",
-    };
-    assert.equal(expectedTags.parent_session, parentKey);
+const message = { role: "user", content: "test note" };
+const text = (value: string) => [{ type: "text", text: value }];
+const done = (data: unknown) => ({ structuredContent: { status: "done", ticks: 1, data } });
+
+function plugin(reply: (...args: any[]) => any) {
+  let create: () => any;
+  const globals = globalThis as any;
+  const symbol = Symbol.for("keep.mcpTransportState");
+  delete globals[symbol];
+  register({
+    registerContextEngine(_name: string, factory: () => any) { create = factory; },
+    registerTool() {},
+    registerCli() {},
+    on() {},
+  });
+  const mcp = globals[symbol].mcp;
+  mcp.client = { callTool: async (...args: any[]) => reply(...args) };
+  return { engine: create!(), mcp };
+}
+
+describe("context engine writes", () => {
+  it("counts only user and assistant messages after a confirmed put", async () => {
+    const calls: any[] = [];
+    const { engine } = plugin(request => {
+      calls.push(request);
+      return done({ stored: { id: "sample" } });
+    });
+    assert.deepEqual(await engine.ingest({ sessionId: "sample", message }), { ingested: true });
+    const messages = [message, { role: "assistant", content: "ok" }, { role: "tool", content: "skip" }];
+    assert.deepEqual(await engine.ingestBatch({ sessionId: "sample", messages }), { ingestedCount: 2 });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].arguments.state, "put");
+    assert.equal(calls[1].arguments.params.id, "sample");
+    assert.equal(calls[1].arguments.params.content, "[user] test note\n\n[assistant] ok");
   });
 
-  it("onSubagentEnded does not archive — item persists", () => {
-    // Design: no `move` call. The child session item stays
-    // in the store with its version history intact.
-    const reasons = ["deleted", "completed", "swept", "released"];
-    for (const reason of reasons) {
-      assert.ok(typeof reason === "string");
-    }
+  for (const [name, result] of Object.entries({
+    "tool error": { ...done({ stored: { id: "sample" } }), isError: true, content: text("failed") },
+    "flow error": { structuredContent: { status: "error", data: { error: "failed" } } },
+    "failed binding": done({ stored: { error: "invalid note" } }),
+    "missing stored ID": done({ stored: {} }),
+    "missing binding": done({}),
+    "stopped flow": { structuredContent: { status: "stopped", cursor: "resume" } },
+    "unstructured message": { content: text("success") },
+  })) {
+    it(`does not report ingestion for ${name}`, async () => {
+      const { engine } = plugin(() => result);
+      assert.deepEqual(await engine.ingest({ sessionId: "sample", message }), { ingested: false });
+      assert.deepEqual(await engine.ingestBatch({ sessionId: "sample", messages: [message] }), { ingestedCount: 0 });
+    });
+  }
+
+  it("links a subagent to its parent and leaves its note after completion", async () => {
+    const calls: any[] = [];
+    const { engine } = plugin(request => {
+      calls.push(request.arguments);
+      return done({ stored: { id: "child" } });
+    });
+    const prep = await engine.prepareSubagentSpawn({ childSessionKey: "child", parentSessionKey: "parent" });
+    assert.equal(typeof prep.rollback, "function");
+    await engine.onSubagentEnded({ childSessionKey: "child", reason: "completed" });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].params.id, "child");
+    assert.equal(calls[0].params.tags.parent_session, "parent");
+  });
+});
+
+describe("transport", () => {
+  it("preserves the status, cursor and rendering of a stopped flow", async () => {
+    const paused = { status: "stopped", ticks: 2, cursor: "resume", rendered: "Paused" };
+    const { mcp } = plugin(() => ({ structuredContent: paused, content: text("Paused") }));
+    assert.deepEqual(await mcp.flow({ state: "get", token_budget: 64 }), paused);
+  });
+
+  it("keeps prompt text and accepts legacy JSON flow responses", async () => {
+    const { mcp } = plugin(({ name }) => name === "keep_prompt"
+      ? { content: text("Prompt"), structuredContent: { status: "done" } }
+      : { content: text(JSON.stringify({ status: "done", data: { stored: { id: "a" } } })) });
+    assert.equal(await mcp.prompt({ name: "reflect" }), "Prompt");
+    await mcp.put({ id: "a", content: "test" });
+  });
+
+  it("passes the memory search timeout through to the SDK", async () => {
+    let timeout;
+    const { mcp } = plugin((_request, _schema, opts) => {
+      timeout = opts.timeout;
+      return done({});
+    });
+    await mcp.flow({ state: "memory-search" });
+    assert.equal(timeout, 15000);
+  });
+
+  it("does not retry a put after losing its response", async () => {
+    const mcp = new KeepMcpTransport() as any;
+    let attempts = 0;
+    mcp.connect = async () => {
+      mcp.client = { async callTool() {
+        attempts++;
+        mcp.client = null;
+        throw new Error("response lost");
+      }};
+    };
+    await assert.rejects(mcp.put({ content: "sample" }), /response lost/);
+    assert.equal(attempts, 1);
   });
 });
 
