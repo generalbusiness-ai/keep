@@ -22,6 +22,8 @@ jobs:
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
           version: "latest"
+          # The Python 3.12 test job owns this shared cache.
+          save-cache: false
       - name: Set up Python
         run: uv python install 3.12
       - name: Build OpenClaw plugin bundle
@@ -62,6 +64,8 @@ jobs:
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
           version: "latest"
+          # The Python 3.12 test job owns this shared cache.
+          save-cache: false
       - name: Set up Python
         run: uv python install 3.12
       - name: Install pip-audit

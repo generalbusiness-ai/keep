@@ -20,6 +20,9 @@ jobs:
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
           version: "latest"
+          # These jobs share a lockfile and cache key. Use one writer so a
+          # release doesn't race six uploads of the same cache.
+          save-cache: ${{ matrix.python-version == '3.12' }}
 
       - name: Set up Python
         run: uv python install ${{ matrix.python-version }}
@@ -53,6 +56,7 @@ jobs:
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
           version: "latest"
+          save-cache: false
 
       - name: Set up Python
         run: uv python install 3.12
