@@ -22,7 +22,7 @@ import time
 import traceback
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -196,7 +196,8 @@ class DocumentRecord:
     updated_at: str
     content_hash: Optional[str] = None
     content_hash_full: Optional[str] = None
-    accessed_at: Optional[str] = None
+    # Reading the note does not change the revision used by undo or indexing.
+    accessed_at: Optional[str] = field(default=None, compare=False)
 
 
 class DocumentStore:
@@ -2070,14 +2071,19 @@ class DocumentStore:
             self._conn.commit()
 
     def restore_latest_version(self, collection: str, id: str) -> Optional[DocumentRecord]:
-        """Restore the most recent archived version as current.
+        """Promote the most recent archive, leaving unversioned notes alone."""
+        return self._restore_head(collection, id)
 
-        Replaces the current document with the latest version from history,
-        then deletes that version row.
+    def undo_head(
+        self, collection: str, id: str, expected: DocumentRecord | None, version: int,
+    ) -> Optional[DocumentRecord]:
+        """Remove one edit only if both the head and its predecessor still match."""
+        return self._restore_head(collection, id, expected=expected, expected_version=version)
 
-        Returns:
-            The restored DocumentRecord, or None if no versions exist.
-        """
+    def _restore_head(
+        self, collection: str, id: str, *, expected: DocumentRecord | None = None,
+        expected_version: int | None = None,
+    ) -> Optional[DocumentRecord]:
         with self._lock:
             self._execute("BEGIN IMMEDIATE")
             try:
@@ -2089,6 +2095,28 @@ class DocumentStore:
                     ORDER BY version DESC LIMIT 1
                 """, (id, collection))
                 row = cursor.fetchone()
+                existing = self._get_unlocked(collection, id)
+                if expected_version is not None:
+                    # Reading a note can touch accessed_at. Only an actual
+                    # edit or a different predecessor invalidates the undo.
+                    if existing != expected or (row["version"] if row else 0) != expected_version:
+                        raise ValueError(f"Note changed while undoing {id}. Check it and try again.")
+                    self._execute(
+                        "DELETE FROM document_parts WHERE collection = ? AND id = ?",
+                        (collection, id),
+                    )
+                    if row is None:
+                        self._execute(
+                            "DELETE FROM documents WHERE collection = ? AND id = ?",
+                            (collection, id),
+                        )
+                        for table in ("edges", "version_edges"):
+                            self._execute(
+                                f"DELETE FROM {table} WHERE collection = ? AND (source_id = ? OR target_id = ?)",
+                                (collection, id, id),
+                            )
+                        self._conn.commit()
+                        return None
                 if row is None:
                     self._conn.rollback()
                     return None
@@ -2099,8 +2127,6 @@ class DocumentStore:
                 content_hash = row["content_hash"]
                 created_at = row["created_at"]
 
-                # Get the original created_at from the current document
-                existing = self._get_unlocked(collection, id)
                 original_created_at = existing.created_at if existing else created_at
 
                 now = self._now()
@@ -2434,8 +2460,10 @@ class DocumentStore:
                     raise ValueError("No versions match the tag filter")
 
                 # Delete matching archived versions from source
-                if matching_versions:
-                    version_nums = [v.version for v in matching_versions]
+                matched = {v.version for v in matching_versions}
+                selected = sorted(matched)
+                for start in range(0, len(selected), SQL_VAR_CHUNK):
+                    version_nums = selected[start:start + SQL_VAR_CHUNK]
                     placeholders = ",".join("?" * len(version_nums))
                     self._execute(f"""
                         DELETE FROM document_versions
@@ -2495,7 +2523,7 @@ class DocumentStore:
                 new_source: Optional[DocumentRecord] = None
                 if current_matches:
                     # Source's current was extracted — need to promote or delete
-                    remaining_versions = [v for v in all_versions if v not in matching_versions]
+                    remaining_versions = [v for v in all_versions if v.version not in matched]
                     if remaining_versions:
                         # Promote newest remaining to current
                         promote = remaining_versions[-1]  # already sorted ASC

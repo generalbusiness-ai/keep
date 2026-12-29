@@ -426,6 +426,10 @@ class DocumentStoreProtocol(Protocol):
         self, collection: str, id: str, delete_versions: bool = True
     ) -> bool: ...
 
+    def undo_head(
+        self, collection: str, id: str, expected: Optional[DocumentRecord], version: int,
+    ) -> Optional[DocumentRecord]: ...
+
     def restore_latest_version(
         self, collection: str, id: str
     ) -> Optional[DocumentRecord]: ...

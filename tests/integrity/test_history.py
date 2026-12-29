@@ -149,3 +149,46 @@ def test_missing_source_embedding_is_rebuilt_after_move(keeper):
     keeper.process_pending(limit=20)
     assert keeper._store.get(vec, "saved").summary == "three"
     assert keeper._store.get(vec, "entry").summary == "two"
+
+
+def test_removing_unversioned_note_clears_part_vectors(keeper, cli):
+    keeper.put("one", id="single")
+    keeper._append_incremental_parts("single", "default", [{"summary": "detail"}])
+    vec = keeper._resolve_chroma_collection()
+    assert keeper._store.get(vec, "single@p1")
+    assert cli("del", "single").exit_code == 0
+    assert keeper._store.get(vec, "single@p1") is None
+    assert keeper.get("single@P{1}") is None
+
+
+def test_part_cleanup_preserves_email_like_history(keeper):
+    note_id = "sam@project.example"
+    for body in ("first", "second", "third"):
+        keeper.put(body, id=note_id)
+    assert keeper.revert(note_id).summary == "second"
+    vec = keeper._resolve_chroma_collection()
+    assert keeper._store.get(vec, f"{note_id}@v1").summary == "first"
+
+
+@pytest.mark.parametrize("has_history", [False, True])
+def test_concurrent_edit_cannot_be_erased_by_undo(keeper, monkeypatch, has_history):
+    if has_history:
+        keeper.put("oldest", id="editing")
+    keeper.put("first", id="editing")
+    original = keeper._document_store.max_version
+    injected = False
+
+    def concurrent_put(collection, note_id):
+        nonlocal injected
+        observed = original(collection, note_id)
+        if not injected and note_id == "editing":
+            injected = True
+            keeper.put("newer", id=note_id)
+        return observed
+
+    monkeypatch.setattr(keeper._document_store, "max_version", concurrent_put)
+    with pytest.raises(ValueError, match="changed"):
+        keeper.revert("editing")
+    assert keeper.get("editing").summary == "newer"
+    assert keeper.get_version("editing", 1).summary == "first"
+    assert keeper._store.get(keeper._resolve_chroma_collection(), "editing").summary == "newer"

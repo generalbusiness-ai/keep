@@ -747,6 +747,17 @@ class MockDocumentStore:
                         current_version=None, limit: int = 3) -> dict:
         return {"prev": []}
 
+    def undo_head(self, collection: str, id: str, expected, version: int):
+        if self.max_version(collection, id) != version:
+            raise ValueError(f"Note changed while undoing {id}")
+        self.delete_parts(collection, id)
+        if version:
+            return self.restore_latest_version(collection, id)
+        self.delete(collection, id)
+        self.delete_edges_for_source(collection, id)
+        self.delete_edges_for_target(collection, id)
+        return None
+
     def restore_latest_version(self, collection: str, id: str):
         """Promote the latest archived version to current.
 

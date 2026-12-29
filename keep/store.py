@@ -16,7 +16,7 @@ from typing import Any, Optional
 
 from .model_lock import ModelLock
 from .tracing import get_tracer
-from .types import Item, SYSTEM_TAG_PREFIX, tag_values, utc_now
+from .types import Item, SYSTEM_TAG_PREFIX, is_part_id, tag_values, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -573,7 +573,7 @@ class ChromaStore:
                         where={"_base_id": id},
                         include=[],
                     )
-                    part_ids = [pid for pid in parts["ids"] if "@p" in pid]
+                    part_ids = [pid for pid in parts["ids"] if is_part_id(pid)]
                     if part_ids:
                         coll.delete(ids=part_ids)
                     count = len(part_ids)

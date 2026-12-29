@@ -5057,6 +5057,9 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         # Delete from both stores (including versions)
         doc_deleted = self._document_store.delete(doc_coll, id, delete_versions=delete_versions)
         chroma_deleted = self._store.delete(chroma_coll, id, delete_versions=delete_versions)
+        if not delete_versions:
+            # Parts describe the removed head, even when retaining history.
+            self._store.delete_parts(chroma_coll, id)
         # Clean up edges (both directions)
         self._document_store.delete_edges_for_source(doc_coll, id)
         self._document_store.delete_edges_for_target(doc_coll, id)
@@ -5108,53 +5111,40 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
         current = self._document_store.get(doc_coll, id)
         max_ver = self._document_store.max_version(doc_coll, id)
 
-        if max_ver == 0:
-            # Never drop archived versions created by an intervening write.
-            self._delete_direct(id, delete_versions=False)
+        if current is None and max_ver == 0:
             return None
+        archived_id = f"{id}@v{max_ver}"
+        embedding = self._store.get_embedding(chroma_coll, archived_id) if max_ver else None
 
-        # Get the versioned ChromaDB ID we need to promote
-        versioned_chroma_id = f"{id}@v{max_ver}"
-
-        # Get the archived embedding from ChromaDB
-        archived_embedding = self._store.get_embedding(chroma_coll, versioned_chroma_id)
-
-        # Restore in DocumentStore (promotes latest version to current)
-        restored = self._document_store.restore_latest_version(doc_coll, id)
-
-        if restored is None:
-            raise ValueError(f"Version changed while undoing {id}. Check the note and try again.")
-
-        # Update ChromaDB: replace current with restored version's data
-        if excludes_embeddings(restored.tags):
-            self._store.delete(chroma_coll, id, delete_versions=True)
-        elif archived_embedding:
-            self._store.upsert(
-                collection=chroma_coll, id=id,
-                embedding=archived_embedding,
-                summary=restored.summary,
-                tags=casefold_tags_for_index(restored.tags),
-            )
-        else:
-            # The archived version has no embedding (e.g. it was deferred at
-            # write time). Drop the stale pre-revert vector row and schedule
-            # a reindex so semantic search reflects the restored content
-            # instead of silently serving the old embedding.
-            self._store.delete_entries(chroma_coll, [id])
-            self._pending_queue.enqueue(
-                id,
-                doc_coll,
-                restored.summary,
-                task_type="reindex",
-                metadata={"tags": dict(restored.tags)},
-            )
-
-        # Delete the versioned entry from ChromaDB
-        self._store.delete_entries(chroma_coll, [versioned_chroma_id])
-
-        # Clean up stale parts (structural decomposition of old content)
-        self._store.delete_parts(chroma_coll, id)
-        self._document_store.delete_parts(doc_coll, id)
+        # Verify the head and predecessor inside the mutation transaction.
+        # An intervening write must never become the target of this undo.
+        restored = self._document_store.undo_head(doc_coll, id, current, max_ver)
+        with self._index_write_guard():
+            if self._document_store.get(doc_coll, id) != restored:
+                # Another committed edit already owns the index.
+                return _record_to_item(restored) if restored else None
+            if restored is None:
+                self._store.delete(chroma_coll, id, delete_versions=True)
+                self._context_cache.notify_delete(id, old_tags=current.tags if current else None)
+                return None
+            if excludes_embeddings(restored.tags):
+                self._store.delete(chroma_coll, id, delete_versions=True)
+            elif embedding:
+                self._store.upsert(
+                    collection=chroma_coll, id=id,
+                    embedding=embedding, summary=restored.summary,
+                    tags=casefold_tags_for_index(restored.tags),
+                )
+            else:
+                # Never expose the discarded text while an unindexed version
+                # is waiting on a replacement embedding.
+                self._store.delete_entries(chroma_coll, [id])
+                self._pending_queue.enqueue(
+                    id, doc_coll, restored.summary,
+                    task_type="reindex", metadata={"tags": dict(restored.tags)},
+                )
+            self._store.delete_entries(chroma_coll, [archived_id])
+            self._store.delete_parts(chroma_coll, id)
 
         old_tags = dict(current.tags) if current else {}
         self._process_edge_tags(id, restored.tags, old_tags, doc_coll, summary=restored.summary)
