@@ -1862,11 +1862,12 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
             raise ValueError(f"invalid export change cursor: {cursor!r}")
         limit = max(0, min(int(limit), _MAX_EXPORT_CHANGES_LIMIT))
 
-        oldest_id, newest_id = self._document_store.sync_outbox_bounds()
+        oldest_id, newest_id = self._document_store.sync_outbox_window()
         compacted = (
-            after_outbox_id > 0
-            and oldest_id is not None
-            and oldest_id > after_outbox_id + 1
+            after_outbox_id > newest_id
+            or (after_outbox_id < newest_id and (
+                oldest_id is None or oldest_id > after_outbox_id + 1
+            ))
         )
         events = self._document_store.list_sync_outbox_since(
             after_outbox_id=after_outbox_id,
@@ -1918,7 +1919,11 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
                     affected_note_ids = [doc_id]
 
                 row["affected_note_ids"] = _dedupe_note_ids(affected_note_ids)
-        head_cursor = newest_id or after_outbox_id
+        # The oldest rows could have been acknowledged while reading the
+        # feed. A gap (even an entirely empty feed) needs a fresh baseline.
+        if limit and after_outbox_id < newest_id:
+            compacted |= not events or events[0]["outbox_id"] > after_outbox_id + 1
+        head_cursor = max(newest_id, events[-1]["outbox_id"] if events else 0)
         next_cursor = events[-1]["outbox_id"] if events else head_cursor
         truncated = (
             bool(events)

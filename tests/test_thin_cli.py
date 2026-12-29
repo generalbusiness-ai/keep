@@ -5,6 +5,7 @@ import io
 import json
 import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from click.exceptions import Exit
@@ -189,6 +190,7 @@ def test_data_export_list_treats_unknown_daemon_endpoint_as_empty(capsys):
 
 def test_data_export_sync_implies_markdown_mode(capsys):
     host = MagicMock()
+    host.export_changes.return_value = {"head_cursor": "15"}
     with patch("keep.cli_app._get_export_host", return_value=host), \
          patch("keep.markdown_mirrors.run_markdown_export_once", return_value=(12, {})) as run_export, \
          patch("keep.cli_app._get_local_daemon_port", return_value=1234), \
@@ -208,6 +210,8 @@ def test_data_export_sync_implies_markdown_mode(capsys):
     assert validate_args[3]["validate_only"] is True
     assert register_args[3]["register_only"] is True
     assert register_args[3]["baseline_complete"] is True
+    assert register_args[3]["source_cursor"] == "15"
+    assert register_args[3]["root"] == validate_args[3]["root"] == str(Path("/tmp/vault").resolve())
     run_export.assert_called_once()
     host.close.assert_called_once()
 
@@ -215,6 +219,7 @@ def test_data_export_sync_implies_markdown_mode(capsys):
 def test_data_export_interval_implies_sync(capsys):
     """--interval without --sync should imply --sync."""
     host = MagicMock()
+    host.export_changes.return_value = {"head_cursor": "15"}
     with patch("keep.cli_app._get_export_host", return_value=host), \
          patch("keep.markdown_mirrors.run_markdown_export_once", return_value=(5, {})), \
          patch("keep.cli_app._get_local_daemon_port", return_value=1234), \
@@ -238,6 +243,7 @@ def test_data_export_interval_implies_sync(capsys):
 def test_data_export_interval_updates_existing_mirror(capsys):
     """--interval on an already-synced directory should update the interval."""
     host = MagicMock()
+    host.export_changes.return_value = {"head_cursor": "15"}
     with patch("keep.cli_app._get_export_host", return_value=host), \
          patch("keep.markdown_mirrors.run_markdown_export_once", return_value=(0, {})), \
          patch("keep.cli_app._get_local_daemon_port", return_value=1234), \
@@ -257,7 +263,7 @@ def test_data_export_stop_implies_markdown_mode(capsys):
         data_export(output="/tmp/vault", sync=True, stop=True)
 
     captured = capsys.readouterr()
-    assert "Stopped markdown sync: /tmp/vault" in captured.err
+    assert f"Stopped markdown sync: {Path('/tmp/vault').resolve()}" in captured.err
 
 
 def test_data_import_markdown_shows_progress_for_multiple_files(tmp_path, capsys):

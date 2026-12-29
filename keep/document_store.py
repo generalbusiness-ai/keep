@@ -5010,6 +5010,18 @@ class DocumentStore:
         oldest, newest = row
         return oldest, newest
 
+    def sync_outbox_window(self) -> tuple[int | None, int]:
+        """Return the oldest event and the last ID issued, even after cleanup.
+
+        Reading both in one statement keeps a concurrent delete from making a
+        missing range look like a quiet period to a newly registered mirror.
+        """
+        row = self._fetchone("""
+            SELECT (SELECT MIN(outbox_id) FROM sync_outbox),
+                   COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'sync_outbox'), 0)
+        """)
+        return row[0], row[1]
+
     def list_sync_outbox_since(
         self,
         *,

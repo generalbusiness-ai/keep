@@ -1225,6 +1225,9 @@ class MockDocumentStore:
         ids = [row["outbox_id"] for row in self._sync_outbox]
         return min(ids), max(ids)
 
+    def sync_outbox_window(self) -> tuple[int | None, int]:
+        return self.sync_outbox_bounds()[0], self._next_sync_outbox_id - 1
+
     def list_sync_outbox_since(
         self, *, after_outbox_id: int = 0, limit: int = 50,
     ) -> list[dict]:

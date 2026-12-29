@@ -53,10 +53,10 @@ from .flow_client import (
 )
 from .markdown_export import _get_export_bundle
 from .markdown_mirrors import (
+    MarkdownMirrorEntry,
     add_markdown_mirror,
-    clear_sync_outbox,
+    baseline_cursor,
     list_markdown_mirrors,
-    record_markdown_mirror_export_success,
     remove_markdown_mirror,
     run_markdown_export_once,
     validate_markdown_mirror,
@@ -765,55 +765,31 @@ class DaemonRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if sync:
+                options = dict(
+                    include_system=include_system, include_parts=include_parts,
+                    include_versions=include_versions, interval=interval,
+                )
+                response = {}
+                completed = source_cursor if baseline_complete else None
+                if not register_only:
+                    # A failed baseline must not leave a new mirror active.
+                    resolved, _ = validate_markdown_mirror(self.keeper, root, interval=interval)
+                    completed = baseline_cursor(export_keeper)
+                    count, info = run_markdown_export_once(
+                        export_keeper, resolved,
+                        include_system=include_system,
+                        include_parts=include_parts,
+                        include_versions=include_versions,
+                        allow_existing=True,
+                        mirror_entry=MarkdownMirrorEntry(root=resolved, **options),
+                    )
+                    response["exported"] = {"count": count, "store_info": info}
                 entry = add_markdown_mirror(
-                    self.keeper,
-                    root,
-                    include_system=include_system,
-                    include_parts=include_parts,
-                    include_versions=include_versions,
-                    interval=interval,
+                    self.keeper, root, **options, completed_cursor=completed,
+                    local_source=export_keeper is self.keeper,
                 )
-                if register_only:
-                    if baseline_complete:
-                        if export_keeper is self.keeper:
-                            clear_sync_outbox(self.keeper)
-                        record_markdown_mirror_export_success(
-                            self.keeper,
-                            entry.root,
-                            source_cursor=source_cursor or None,
-                        )
-                    self._json(200, {
-                        "sync": {
-                            "root": entry.root,
-                            "interval": entry.interval,
-                            "include_system": entry.include_system,
-                            "include_parts": entry.include_parts,
-                            "include_versions": entry.include_versions,
-                        },
-                    })
-                    return
-                count, info = run_markdown_export_once(
-                    export_keeper,
-                    entry.root,
-                    include_system=entry.include_system,
-                    include_parts=entry.include_parts,
-                    include_versions=entry.include_versions,
-                    allow_existing=True,
-                    mirror_entry=entry,
-                )
-                if export_keeper is self.keeper:
-                    clear_sync_outbox(self.keeper)
-                record_markdown_mirror_export_success(self.keeper, entry.root)
-                self._json(200, {
-                    "sync": {
-                        "root": entry.root,
-                        "interval": entry.interval,
-                        "include_system": entry.include_system,
-                        "include_parts": entry.include_parts,
-                        "include_versions": entry.include_versions,
-                    },
-                    "exported": {"count": count, "store_info": info},
-                })
+                response["sync"] = {"root": entry.root, **options}
+                self._json(200, response)
                 return
 
             count, info = run_markdown_export_once(

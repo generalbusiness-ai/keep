@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import tempfile
+import threading
+from copy import deepcopy
+from functools import wraps
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -67,6 +71,7 @@ class MarkdownMirrorEntry:
     last_run: str = ""
     last_error: str = ""
     source_cursor: str = ""
+    local_cursor: int = 0
 
     def is_due(self, now: datetime | None = None) -> bool:
         if not self.enabled:
@@ -175,22 +180,39 @@ def _load_markdown_mirrors_legacy_store(keeper: Keeper) -> list[MarkdownMirrorEn
     ]
 
 
-def load_markdown_mirrors(keeper: Keeper) -> list[MarkdownMirrorEntry]:
+# Registry updates come from the daemon tick and from request threads.
+# Never hold this lock across network calls or rendering.
+_registry_lock = threading.RLock()
+
+
+def _registry_update(fn):
+    @wraps(fn)
+    def update(*args, **kwargs):
+        with _registry_lock:
+            return fn(*args, **kwargs)
+    return update
+
+
+def load_markdown_mirrors(keeper: Keeper, *, strict: bool = False) -> list[MarkdownMirrorEntry]:
     registry_path = _mirror_registry_path(keeper)
     if registry_path.exists():
-        return load_mirror_registry(registry_path)
+        return load_mirror_registry(registry_path, strict=strict)
     return _load_markdown_mirrors_legacy_store(keeper)
 
 
-def load_mirror_registry(registry_path: Path) -> list[MarkdownMirrorEntry]:
+def load_mirror_registry(registry_path: Path, *, strict: bool = False) -> list[MarkdownMirrorEntry]:
     """Read the local mirror registry without constructing a Keeper."""
     if registry_path.exists():
         try:
             items = yaml.safe_load(registry_path.read_text(encoding="utf-8"))
         except (OSError, yaml.YAMLError):
+            if strict:
+                raise
             logger.warning("Failed to parse markdown mirror registry: %s", registry_path)
             return []
-        if not isinstance(items, list):
+        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+            if strict:
+                raise ValueError(f"Invalid markdown mirror registry: {registry_path}")
             return []
         return [
             _dict_to_mirror(item)
@@ -200,23 +222,35 @@ def load_mirror_registry(registry_path: Path) -> list[MarkdownMirrorEntry]:
     return []
 
 
+@_registry_update
 def save_markdown_mirrors(keeper: Keeper, entries: list[MarkdownMirrorEntry]) -> None:
     payload = [_mirror_to_dict(entry) for entry in entries]
     registry_path = _mirror_registry_path(keeper)
     registry_path.parent.mkdir(parents=True, exist_ok=True)
     if payload:
         content = yaml.safe_dump(payload, default_flow_style=False)
-        with tempfile.NamedTemporaryFile(
-            "w",
-            encoding="utf-8",
-            dir=registry_path.parent,
-            prefix="markdown-mirrors-",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp:
-            tmp.write(content)
-            tmp_path = Path(tmp.name)
-        tmp_path.replace(registry_path)
+        # The registry represents the outstanding work after outbox rows are
+        # acknowledged. Make the contents and rename durable before returning.
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w", encoding="utf-8", dir=registry_path.parent,
+                prefix="markdown-mirrors-", suffix=".tmp", delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                tmp.write(content)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            tmp_path.replace(registry_path)
+            if os.name == "posix":
+                parent = os.open(registry_path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(parent)
+                finally:
+                    os.close(parent)
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
     else:
         try:
             registry_path.unlink()
@@ -259,6 +293,7 @@ def next_markdown_mirror_delay(entries: list[MarkdownMirrorEntry]) -> float:
     return max(0.0, min_delay)
 
 
+@_registry_update
 def record_markdown_mirror_export_success(
     keeper: Keeper,
     root: str | Path,
@@ -269,7 +304,7 @@ def record_markdown_mirror_export_success(
 
 
     resolved_root = str(_resolve_root(root))
-    entries = load_markdown_mirrors(keeper)
+    entries = load_markdown_mirrors(keeper, strict=True)
     changed = False
     now_ts = _utc_now()
     for entry in entries:
@@ -298,6 +333,17 @@ def path_inside_markdown_mirror(keeper: Keeper, path: str | Path) -> bool:
     )
 
 
+def baseline_cursor(source) -> str:
+    """Take the boundary *before* rendering, so edits during export replay."""
+    if not _supports_export_change_feed(source):
+        return ""
+    feed = source.export_changes(limit=0)
+    if not isinstance(feed, dict):
+        raise ValueError("Invalid export change feed response")
+    return str(feed.get("head_cursor") or feed.get("cursor") or "0")
+
+
+@_registry_update
 def add_markdown_mirror(
     keeper: Keeper,
     root: str | Path,
@@ -306,37 +352,48 @@ def add_markdown_mirror(
     include_parts: bool = False,
     include_versions: bool = False,
     interval: str = _DEFAULT_INTERVAL,
+    completed_cursor: str | None = None,
+    local_source: bool = True,
 ) -> MarkdownMirrorEntry:
+    """Register settings and any completed baseline in one atomic write."""
+    resolved_root, entries = validate_markdown_mirror(keeper, root, interval=interval)
+    entry = next((e for e in entries if e.root == resolved_root), None)
+    if entry is None:
+        entry = MarkdownMirrorEntry(root=resolved_root, added_at=_utc_now())
+        entries.append(entry)
+    entry.include_system = include_system
+    entry.include_parts = include_parts
+    entry.include_versions = include_versions
+    entry.interval = interval
+    entry.enabled = True
 
+    if completed_cursor is not None:
+        entry.last_run = _utc_now()
+        entry.pending_since = ""
+        entry.pending_full_replan = False
+        entry.pending_note_ids = []
+        entry.last_error = ""
+        entry.source_cursor = "" if local_source else completed_cursor
+        entry.local_cursor = 0
+        if local_source:
+            oldest, head = keeper._document_store.sync_outbox_window()
+            cursor = int(completed_cursor or head)
+            # A poll may have run during the CLI export, even if there were
+            # no previous mirrors. Repair a missing interval with a full pass.
+            # Older clients also have no trustworthy baseline boundary.
+            if (not completed_cursor or not 0 <= cursor <= head
+                    or (cursor < head and (oldest is None or oldest > cursor + 1))):
+                entry.pending_since = entry.last_run
+                entry.pending_full_replan = True
+                cursor = head
+            entry.local_cursor = cursor
 
-    resolved_root, entries = validate_markdown_mirror(
-        keeper,
-        root,
-        interval=interval,
-    )
-
-    for entry in entries:
-        if entry.root != resolved_root:
-            continue
-        entry.include_system = include_system
-        entry.include_parts = include_parts
-        entry.include_versions = include_versions
-        entry.interval = interval
-        entry.enabled = True
-        save_markdown_mirrors(keeper, entries)
-        return entry
-
-    entry = MarkdownMirrorEntry(
-        root=resolved_root,
-        include_system=include_system,
-        include_parts=include_parts,
-        include_versions=include_versions,
-        interval=interval,
-        enabled=True,
-        added_at=_utc_now(),
-    )
-    entries.append(entry)
     save_markdown_mirrors(keeper, entries)
+    if completed_cursor is not None and local_source:
+        # Reclaim only the common prefix already accounted for by every root.
+        through = min(e.local_cursor for e in entries if e.enabled)
+        if through:
+            clear_sync_outbox(keeper, through=through)
     return entry
 
 
@@ -349,7 +406,7 @@ def validate_markdown_mirror(
     """Validate mirror registration without mutating store state."""
     parse_duration(interval)
     resolved_root = str(_resolve_root(root))
-    entries = load_markdown_mirrors(keeper)
+    entries = load_markdown_mirrors(keeper, strict=True)
 
     for watch in load_watches(keeper):
         if watch.kind not in ("file", "directory"):
@@ -368,9 +425,10 @@ def validate_markdown_mirror(
     return resolved_root, entries
 
 
+@_registry_update
 def remove_markdown_mirror(keeper: Keeper, root: str | Path) -> bool:
     resolved_root = str(_resolve_root(root))
-    entries = load_markdown_mirrors(keeper)
+    entries = load_markdown_mirrors(keeper, strict=True)
     kept = [entry for entry in entries if entry.root != resolved_root]
     if len(kept) == len(entries):
         return False
@@ -861,46 +919,38 @@ def run_markdown_export_once(
     return count, info
 
 
-def _drain_sync_outbox(
-    keeper: Keeper,
-    *,
-    discard: bool,
-    max_rows: int | None = None,
-) -> tuple[list[dict[str, Any]], int]:
-    # Bound each poll's outbox work so large mutation bursts do not turn one
-    # daemon tick into an unbounded drain-and-plan pause.
-    events: list[dict[str, Any]] = []
+def clear_sync_outbox(keeper: Keeper, *, through: int | None = None) -> int:
+    """Remove only a known-safe prefix. Newer concurrent writes stay queued."""
+    store = keeper._document_store
+    if through is None:
+        _, through = store.sync_outbox_window()
     discarded = 0
-    while True:
-        remaining = None if max_rows is None else max_rows - (len(events) + discarded)
-        if remaining is not None and remaining <= 0:
+    while through:
+        rows = store.list_sync_outbox_since(limit=200)
+        ids = [row["outbox_id"] for row in rows if row["outbox_id"] <= through]
+        if not ids:
             break
-        rows = keeper._document_store.dequeue_sync_outbox(
-            limit=200 if remaining is None else min(200, remaining),
-        )
-        if not rows:
+        store.complete_sync_outbox(ids)
+        discarded += len(ids)
+        if ids[-1] == through:
             break
-        outbox_ids = [row["outbox_id"] for row in rows]
-        if discard:
-            keeper._document_store.complete_sync_outbox(outbox_ids)
-            discarded += len(rows)
-            continue
-        events.extend(rows)
-        keeper._document_store.complete_sync_outbox(outbox_ids)
-    return events, discarded
-
-
-def clear_sync_outbox(keeper: Keeper) -> int:
-    """Discard all pending sync-outbox rows after a baseline full export.
-
-    This is for one-shot baseline exports that have already materialized the
-    entire store state into a mirror root, such as the initial `--sync`
-    registration path. It should not run after ordinary mirror polling passes,
-    because that would drop events that arrived while another mirror was
-    exporting.
-    """
-    _events, discarded = _drain_sync_outbox(keeper, discard=True)
     return discarded
+
+
+def _save_poll_progress(keeper, before, entries, events) -> bool:
+    """Commit plans first. A crash before acknowledgment can only replay rows.
+
+    If an admin request registered or removed a mirror in the meantime, retry
+    with the new registry on the next tick instead of clobbering its changes.
+    """
+    with _registry_lock:
+        if load_markdown_mirrors(keeper, strict=True) != before:
+            return False
+        if entries != before:
+            save_markdown_mirrors(keeper, entries)
+        if events:
+            keeper._document_store.complete_sync_outbox([row["outbox_id"] for row in events])
+        return True
 
 
 def _supports_export_change_feed(keeper: Any) -> bool:
@@ -919,52 +969,41 @@ def poll_markdown_mirrors(keeper: Keeper, *, source_keeper=None) -> dict[str, in
     # handled as bounded incremental rewrites through the shared dependency
     # service.
     source_keeper = source_keeper or keeper
-    entries = load_markdown_mirrors(keeper)
-
-
-    if not entries:
-        if source_keeper is keeper:
-            _events, discarded = _drain_sync_outbox(keeper, discard=True)
-        else:
-            discarded = 0
-        return {"checked": 0, "exported": 0, "errors": 0, "discarded": discarded}
-
+    with _registry_lock:
+        entries = load_markdown_mirrors(keeper, strict=True)
+    before = deepcopy(entries)
     now = datetime.now(timezone.utc)
     now_ts = _utc_now()
-    dirty = False
     stats = {"checked": 0, "exported": 0, "errors": 0, "discarded": 0}
+    local_events = []
     if source_keeper is keeper:
-        events, _discarded = _drain_sync_outbox(
-            keeper,
-            discard=False,
-            max_rows=_SYNC_OUTBOX_MAX_EVENTS_PER_POLL,
+        # Polling is single-writer. Read non-destructively until every enabled
+        # mirror has a durable plan or already covered the rows at baseline.
+        local_events = keeper._document_store.list_sync_outbox_since(
+            limit=_SYNC_OUTBOX_MAX_EVENTS_PER_POLL,
         )
-        if events:
-            for entry in entries:
-                if not entry.enabled:
-                    continue
-                plan = _plan_markdown_mirror_update(keeper, entry, events)
-                if not plan.full_replan and not plan.note_ids:
-                    continue
-                event_times = [
-                    (row.get("created_at") or now_ts)
-                    for row in events
-                    if row.get("collection") == _DOC_COLLECTION
-                ]
-                pending_since = min(
-                    [entry.pending_since] + event_times
-                    if entry.pending_since else event_times
-                )
-                if entry.pending_since != pending_since:
-                    entry.pending_since = pending_since
-                if plan.full_replan:
-                    entry.pending_full_replan = True
-                    entry.pending_note_ids = []
-                elif not entry.pending_full_replan:
-                    merged = set(entry.pending_note_ids)
-                    merged.update(plan.note_ids)
-                    entry.pending_note_ids = sorted(merged)
-                dirty = True
+        if not entries:
+            stats["discarded"] = len(local_events)
+        for entry in entries:
+            if not entry.enabled:
+                continue
+            events = [row for row in local_events if row["outbox_id"] > entry.local_cursor]
+            if not events:
+                continue
+            plan = _plan_markdown_mirror_update(keeper, entry, events)
+            entry.local_cursor = events[-1]["outbox_id"]
+            if not plan.full_replan and not plan.note_ids:
+                continue
+            event_times = [
+                row.get("created_at") or now_ts for row in events
+                if row.get("collection") == _DOC_COLLECTION
+            ]
+            entry.pending_since = min([entry.pending_since or now_ts, *event_times])
+            if plan.full_replan:
+                entry.pending_full_replan = True
+                entry.pending_note_ids = []
+            elif not entry.pending_full_replan:
+                entry.pending_note_ids = sorted(set(entry.pending_note_ids).union(plan.note_ids))
     elif _supports_export_change_feed(source_keeper):
         for entry in entries:
             if not entry.enabled:
@@ -977,13 +1016,11 @@ def poll_markdown_mirrors(keeper: Keeper, *, source_keeper=None) -> dict[str, in
             except Exception as exc:
                 entry.last_error = str(exc)
                 stats["errors"] += 1
-                dirty = True
                 continue
 
             if not isinstance(feed, dict):
                 entry.last_error = "invalid export change feed response"
                 stats["errors"] += 1
-                dirty = True
                 continue
 
             head_cursor = str(feed.get("head_cursor") or entry.source_cursor or "0")
@@ -997,7 +1034,6 @@ def poll_markdown_mirrors(keeper: Keeper, *, source_keeper=None) -> dict[str, in
             target_cursor = head_cursor if (compacted or truncated) else next_cursor
             if entry.source_cursor != target_cursor:
                 entry.source_cursor = target_cursor
-                dirty = True
 
             if not compacted and not truncated and not events:
                 continue
@@ -1031,7 +1067,6 @@ def poll_markdown_mirrors(keeper: Keeper, *, source_keeper=None) -> dict[str, in
                 merged.update(plan.note_ids)
                 entry.pending_note_ids = sorted(merged)
             entry.last_error = ""
-            dirty = True
     else:
         for entry in entries:
             if not entry.enabled:
@@ -1039,64 +1074,41 @@ def poll_markdown_mirrors(keeper: Keeper, *, source_keeper=None) -> dict[str, in
             pending_since = entry.pending_since or entry.last_run or entry.added_at or now_ts
             if entry.pending_since != pending_since:
                 entry.pending_since = pending_since
-                dirty = True
     if source_keeper is keeper:
         for entry in entries:
             if entry.pending_since and not entry.pending_full_replan and not entry.pending_note_ids:
                 entry.pending_since = ""
-                dirty = True
+    if entries != before or local_events:
+        if not _save_poll_progress(keeper, before, entries, local_events):
+            stats["discarded"] = 0
+            return stats
+        before = deepcopy(entries)
+
+    dirty = False
     for entry in entries:
         if not entry.is_due(now):
             continue
-        plan = MarkdownMirrorUpdatePlan(
-            full_replan=entry.pending_full_replan or not entry.pending_note_ids,
-            note_ids=tuple(entry.pending_note_ids),
-        )
-        if not plan.full_replan and not plan.note_ids:
-            entry.pending_since = ""
-            entry.last_error = ""
-            entry.pending_note_ids = []
-            entry.pending_full_replan = False
-            dirty = True
-            continue
         stats["checked"] += 1
+        options = dict(
+            include_system=entry.include_system,
+            include_parts=entry.include_parts,
+            include_versions=entry.include_versions,
+            mirror_entry=entry,
+        )
         try:
-            if plan.full_replan:
+            if not entry.pending_full_replan and entry.pending_note_ids:
+                try:
+                    run_markdown_export_incremental(
+                        source_keeper, entry.root, note_ids=list(entry.pending_note_ids), **options,
+                    )
+                except _IncrementalExportNeedsFullReplan:
+                    # Preserve the need for a rebuild if this attempt fails.
+                    entry.pending_full_replan = True
+                    entry.pending_note_ids = []
+            if entry.pending_full_replan or not entry.pending_note_ids:
                 run_markdown_export_once(
-                    source_keeper,
-                    entry.root,
-                    include_system=entry.include_system,
-                    include_parts=entry.include_parts,
-                    include_versions=entry.include_versions,
-                    allow_existing=True,
-                    mirror_entry=entry,
+                    source_keeper, entry.root, allow_existing=True, **options,
                 )
-            else:
-                run_markdown_export_incremental(
-                    source_keeper,
-                    entry.root,
-                    note_ids=list(plan.note_ids),
-                    include_system=entry.include_system,
-                    include_parts=entry.include_parts,
-                    include_versions=entry.include_versions,
-                    mirror_entry=entry,
-                )
-            entry.last_run = now_ts
-            entry.pending_since = ""
-            entry.pending_note_ids = []
-            entry.pending_full_replan = False
-            entry.last_error = ""
-            stats["exported"] += 1
-        except _IncrementalExportNeedsFullReplan:
-            run_markdown_export_once(
-                source_keeper,
-                entry.root,
-                include_system=entry.include_system,
-                include_parts=entry.include_parts,
-                include_versions=entry.include_versions,
-                allow_existing=True,
-                mirror_entry=entry,
-            )
             entry.last_run = now_ts
             entry.pending_since = ""
             entry.pending_note_ids = []
@@ -1110,5 +1122,5 @@ def poll_markdown_mirrors(keeper: Keeper, *, source_keeper=None) -> dict[str, in
         dirty = True
 
     if dirty:
-        save_markdown_mirrors(keeper, entries)
+        _save_poll_progress(keeper, before, entries, [])
     return stats

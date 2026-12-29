@@ -2911,10 +2911,13 @@ def data_export(
         if sync:
             count = 0
             source_cursor = ""
+            if output == "-":
+                typer.echo("Error: markdown export requires a directory path, not '-'", err=True)
+                raise SystemExit(1)
+            # Resolve in the caller's working directory. The daemon may have
+            # been started in a completely different project.
+            output = str(_markdown_mirrors._resolve_root(output))
             if not stop:
-                if output == "-":
-                    typer.echo("Error: markdown export requires a directory path, not '-'", err=True)
-                    raise SystemExit(1)
                 port = _get_local_daemon_port()
                 status, data = _daemon_request(
                     "POST",
@@ -2942,6 +2945,7 @@ def data_export(
                             _console_support._progress_bar(current, total, label, err=True)
 
                 try:
+                    source_cursor = _markdown_mirrors.baseline_cursor(kp)
                     try:
                         count, _info = _markdown_mirrors.run_markdown_export_once(
                             kp,
@@ -2962,13 +2966,6 @@ def data_export(
                             err=True,
                         )
                         raise SystemExit(1) from None
-                    if (
-                        not _supports_local_markdown_export(kp)
-                        and hasattr(kp, "export_changes")
-                    ):
-                        feed = kp.export_changes(limit=0)
-                        if isinstance(feed, dict):
-                            source_cursor = str(feed.get("cursor") or "")
                 finally:
                     kp.close()
 

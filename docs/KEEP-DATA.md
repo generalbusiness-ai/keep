@@ -135,7 +135,9 @@ keep data export ~/vault --sync --stop                 # Stop mirroring
 keep data export --list                                # List active mirrors
 ```
 
-`--sync` performs an immediate one-shot markdown export with progress, then registers the directory as a **daemon-owned continuous mirror**.
+`--sync` exports the notes immediately and registers the directory with the daemon for ongoing updates. Relative paths start from the directory where you run the command. Use the same directory or the full path to stop a mirror.
+
+Each mirror tracks its own progress. Starting a second mirror preserves changes waiting for the first. Edits made during the initial export are picked up on the next sync. If Keep stops partway through a refresh, the daemon retries outstanding work after restart.
 
 - With a local authoritative store, the daemon watches keep mutations (note creates, updates, deletes, tag changes, edge changes, part/version changes) via a trigger-based sync outbox and automatically re-exports affected note bundles on a debounced interval.
 - With a remote authoritative store, the local daemon owns the mirror registration and local files. It polls the remote export change feed when available and rewrites only the affected note bundles for ordinary updates. Structural changes or feed gaps still trigger a debounced whole-mirror rebuild. If the remote endpoint does not support the change feed yet, the local daemon falls back to coarse interval-based full re-exports.
