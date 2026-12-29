@@ -64,7 +64,7 @@ from .console_support import (
     print_pending_list_lightweight,
     run_pending_daemon,
 )
-from .ignore import merge_excludes, parse_ignore_patterns
+from .ignore import match_ignore, parse_ignore_patterns
 from . import markdown_export as _markdown_export
 from .markdown_import import count_markdown_import_files
 from .markdown_mirrors import run_markdown_export_once
@@ -1617,8 +1617,18 @@ def find(
         typer.echo(_render_find(data, port))
 
 
+def _remove_source_watch(port: int, source: str, kind: str, *, json_output: bool) -> None:
+    """Removing a watch is independent of reading or updating the source."""
+    data = _post(port, "/v1/notes", {"uri": source, "watch_kind": kind, "unwatch": True})
+    if _is_json(json_output):
+        typer.echo(json.dumps(data, indent=2))
+    else:
+        label = "watch removed" if data.get("unwatch") else "not watching"
+        typer.echo(f"{label}: {source}", err=True)
+
+
 def _put_directory(
-    port: int, resolved_path: Path, parsed_tags: dict, *,
+    port: int | None, resolved_path: Path, parsed_tags: dict, *,
     recurse: bool, exclude: list[str] | None,
     watch: bool, unwatch: bool, interval: str | None,
     force: bool, json_output: bool,
@@ -1631,57 +1641,54 @@ def _put_directory(
         )
         raise typer.Exit(1)
 
-    max_dir_files = 1000
+    if unwatch:
+        _remove_source_watch(
+            _get_port() if port is None else port, resolved_path.as_uri(), "directory",
+            json_output=json_output,
+        )
+        return
 
-    # Fast local precheck so obviously ineligible directories fail before
-    # we try to bootstrap the daemon just to discover there is nothing to do.
-    preflight_files = _list_directory_files(
-        resolved_path,
-        recurse=recurse,
-        exclude=exclude or None,
-    )
-    if not preflight_files:
+    def no_files() -> None:
         typer.echo(f"Error: no eligible files in {resolved_path}/", err=True)
         hint = "hidden files and symlinks are skipped"
         if not recurse:
-            hint += "; use -r to recurse into subdirectories"
+            hint += ". Use -r to recurse into subdirectories"
         typer.echo(f"Hint: {hint}", err=True)
         raise typer.Exit(1)
-    if len(preflight_files) > max_dir_files:
-        typer.echo(
-            f"Error: directory has {len(preflight_files)} files (max {max_dir_files})",
-            err=True,
-        )
-        typer.echo(
-            "Hint: increase max_dir_files in keep.toml or index files individually",
-            err=True,
-        )
-        raise typer.Exit(1)
 
-    # Get ignore patterns from the store's .ignore doc (if any)
-    ignore_patterns: list[str] = []
-    try:
-        status, data = _daemon_request("GET", port, f"/v1/notes/{_q('.ignore')}")
-        if status == 200 and data.get("summary"):
-            ignore_patterns = parse_ignore_patterns(data["summary"])
-    except Exception:
-        pass
-
-    combined_exclude = merge_excludes(ignore_patterns, exclude)
-    files = _list_directory_files(resolved_path, recurse=recurse, exclude=combined_exclude or None)
+    # One walk supplies both preflight and indexing. An empty directory does
+    # not require a daemon, and store-wide exclusions count toward neither
+    # the configured limit nor the progress total.
+    files = _list_directory_files(resolved_path, recurse=recurse, exclude=exclude or None)
     if not files:
-        typer.echo(f"Error: no eligible files in {resolved_path}/", err=True)
-        hint = "hidden files and symlinks are skipped"
-        if not recurse:
-            hint += "; use -r to recurse into subdirectories"
-        typer.echo(f"Hint: {hint}", err=True)
+        no_files()
+    try:
+        max_dir_files = load_config(_config_dir_for_store()).max_dir_files
+    except FileNotFoundError:
+        max_dir_files = StoreConfig.max_dir_files
+    if port is None:
+        port = _get_port()
+    status, data = _daemon_request("GET", port, f"/v1/notes/{_q('.ignore')}")
+    if status not in (200, 404):
+        typer.echo(f"Error reading .ignore: {_daemon_error_message(data)}", err=True)
         raise typer.Exit(1)
+    if status == 200 and data.get("summary"):
+        patterns = parse_ignore_patterns(data["summary"])
 
+        def excluded(path: Path) -> bool:
+            if match_ignore(path.as_uri(), patterns):
+                return True
+            # The recursive walk normally prunes matching subdirectories.
+            return any(
+                match_ignore((resolved_path / parent).as_uri(), patterns)
+                for parent in path.relative_to(resolved_path).parents if parent != Path(".")
+            )
+
+        files = [path for path in files if not excluded(path)]
+        if not files:
+            no_files()
     if len(files) > max_dir_files:
-        typer.echo(
-            f"Error: directory has {len(files)} files (max {max_dir_files})",
-            err=True,
-        )
+        typer.echo(f"Error: directory has {len(files)} files (max {max_dir_files})", err=True)
         typer.echo("Hint: increase max_dir_files in keep.toml or index files individually", err=True)
         raise typer.Exit(1)
 
@@ -1690,7 +1697,7 @@ def _put_directory(
     total = len(files)
     is_tty = sys.stderr.isatty()
     for i, fpath in enumerate(files, 1):
-        file_uri = f"file://{fpath}"
+        file_uri = fpath.as_uri()
         rel = str(fpath.relative_to(resolved_path) if recurse else fpath.name)
         body: dict = {"uri": file_uri, "tags": parsed_tags or None, "force": force or None}
         try:
@@ -1715,79 +1722,30 @@ def _put_directory(
     for e in errors:
         typer.echo(f"  error: {e}", err=True)
 
-    if _is_remote_port(port):
-        return
-
-    # Queue initial git-history ingest for any repos under the imported tree.
-    # This is separate from file indexing because commit items are background
-    # work owned by the daemon, not inline CLI work.
-    dir_body: dict = {
-        "uri": f"file://{resolved_path}",
-        "tags": parsed_tags or None,
-        "force": None,
-        "watch_kind": "directory",
-    }
-
-    # Watch management
-    if watch or unwatch:
-        watch_body = dict(dir_body)
+    result = {"indexed": indexed, "errors": errors}
+    if not _is_remote_port(port):
+        # Initial Git history and an ongoing watch are independent requests.
+        body = {
+            "uri": resolved_path.as_uri(), "tags": parsed_tags or None,
+            "watch_kind": "directory", "enqueue_git": True,
+            "recurse": recurse, "exclude": exclude,
+        }
         if watch:
-            watch_body["enqueue_git"] = True
-            watch_body["watch"] = True
-            watch_body["recurse"] = recurse
-            watch_body["exclude"] = exclude
-            if interval:
-                watch_body["interval"] = interval
-        elif unwatch:
-            watch_body["unwatch"] = True
-        try:
-            status, data = _daemon_request("POST", port, "/v1/notes", watch_body)
-            if status == 200:
-                if data.get("git", {}).get("queued"):
-                    typer.echo("git: changelog ingest queued", err=True)
-                if watch and data.get("watch"):
-                    typer.echo(
-                        f"watching {resolved_path}/ "
-                        f"(interval {data['watch']['interval']})",
-                        err=True,
-                    )
-                elif unwatch:
-                    if data.get("unwatch"):
-                        typer.echo(f"watch removed: {resolved_path}/", err=True)
-                    else:
-                        typer.echo(f"not watching: {resolved_path}/", err=True)
-            else:
-                err = _daemon_error_message(data) if isinstance(data, dict) else str(data)
-                typer.echo(
-                    f"Warning: watch registration failed: {err or 'unknown error'}",
-                    err=True,
-                )
-        except Exception as e:
-            typer.echo(
-                f"Warning: watch registration failed: {e}",
-                err=True,
-            )
-    else:
-        git_body = dict(dir_body)
-        git_body["enqueue_git"] = True
-        git_body["recurse"] = recurse
-        git_body["exclude"] = exclude
-        try:
-            status, data = _daemon_request("POST", port, "/v1/notes", git_body)
-            if status == 200:
-                if data.get("git", {}).get("queued"):
-                    typer.echo("git: changelog ingest queued", err=True)
-            else:
-                err = _daemon_error_message(data) if isinstance(data, dict) else str(data)
-                typer.echo(
-                    f"Warning: git ingest enqueue failed: {err or 'unknown error'}",
-                    err=True,
-                )
-        except Exception as e:
-            typer.echo(
-                f"Warning: git ingest enqueue failed: {e}",
-                err=True,
-            )
+            body.update(watch=True, interval=interval)
+        status, data = _daemon_request("POST", port, "/v1/notes", body)
+        if status != 200 or (watch and not data.get("watch")):
+            operation = "watch registration" if watch else "git ingest enqueue"
+            typer.echo(f"Error: {operation} failed: {_daemon_error_message(data)}", err=True)
+            raise typer.Exit(1)
+        result.update(data)
+        if data.get("git", {}).get("queued"):
+            typer.echo("git: changelog ingest queued", err=True)
+        if watch:
+            typer.echo(f"watching {resolved_path}/ (interval {data['watch']['interval']})", err=True)
+    if _is_json(json_output):
+        typer.echo(json.dumps(result, indent=2))
+    if errors:
+        raise typer.Exit(1)
 
 
 @app.command()
@@ -1839,6 +1797,19 @@ def put(
 
     parsed_tags = _write_tag_args(tags)
 
+    if unwatch:
+        if not source or source == "-":
+            typer.echo("Error: --unwatch requires a file, directory or URL", err=True)
+            raise typer.Exit(1)
+        if source.startswith(("http://", "https://")):
+            uri, kind = source, "url"
+        else:
+            path = Path(file_uri_to_path(source)).expanduser().resolve()
+            kind = "directory" if path.is_dir() else "file"
+            uri = path.as_uri()
+        _remove_source_watch(_get_port(), uri, kind, json_output=json_output)
+        return
+
     use_now_put_path = _should_use_now_put_path(
         source,
         id=id,
@@ -1848,6 +1819,10 @@ def put(
         interval=interval,
         force=force,
     )
+
+    if watch and (not source or source == "-"):
+        typer.echo("Error: --watch requires a file, directory or URL", err=True)
+        raise typer.Exit(1)
 
     # Stdin mode
     if source == "-" or (source is None and _has_stdin_data()):
@@ -1888,6 +1863,8 @@ def put(
             uri = source
             content = None
             watch_kind = "url" if source.startswith(("http://", "https://")) else "file"
+            if watch_kind == "file":
+                is_directory = Path(file_uri_to_path(source)).is_dir()
         else:
             # Inline note content can be arbitrarily long; probing it as a
             # filesystem path must never turn validation into an OS error.
@@ -1902,34 +1879,9 @@ def put(
             if id is not None:
                 typer.echo("Error: --id cannot be used with directory mode", err=True)
                 raise typer.Exit(1)
-            # Directory mode — iterate locally, put each file via HTTP
-            resolved_dir = Path(source).resolve()
-            max_dir_files = 1000
-            preflight_files = _list_directory_files(
-                resolved_dir,
-                recurse=recurse,
-                exclude=exclude or None,
-            )
-            if not preflight_files:
-                typer.echo(f"Error: no eligible files in {resolved_dir}/", err=True)
-                hint = "hidden files and symlinks are skipped"
-                if not recurse:
-                    hint += "; use -r to recurse into subdirectories"
-                typer.echo(f"Hint: {hint}", err=True)
-                raise typer.Exit(1)
-            if len(preflight_files) > max_dir_files:
-                typer.echo(
-                    f"Error: directory has {len(preflight_files)} files (max {max_dir_files})",
-                    err=True,
-                )
-                typer.echo(
-                    "Hint: increase max_dir_files in keep.toml or index files individually",
-                    err=True,
-                )
-                raise typer.Exit(1)
-            port = _get_port()
+            resolved_dir = Path(file_uri_to_path(source)).resolve()
             _put_directory(
-                port, resolved_dir, parsed_tags,
+                None, resolved_dir, parsed_tags,
                 recurse=recurse, exclude=exclude,
                 watch=watch, unwatch=unwatch, interval=interval,
                 force=force, json_output=json_output,
@@ -1938,12 +1890,15 @@ def put(
         elif not source.startswith("%"):
             try:
                 if Path(source).exists():
-                    uri = f"file://{Path(source).resolve()}"
+                    uri = Path(source).resolve().as_uri()
                     content = None
             except OSError:
                 # Overlong inline text is not a filesystem path.
                 pass
 
+        if watch and uri is None:
+            typer.echo("Error: --watch requires a file, directory or URL", err=True)
+            raise typer.Exit(1)
         if content is not None and uri is None:
             config_dir = _config_dir_for_store()
             cfg = load_or_create_config(config_dir)
@@ -1988,8 +1943,6 @@ def put(
             body["watch_kind"] = watch_kind
             if interval:
                 body["interval"] = interval
-        elif unwatch:
-            body["unwatch"] = True
         data = _post(port, "/v1/notes", body)
 
     if _is_json(json_output):
@@ -1998,8 +1951,6 @@ def put(
         msg = f"{data.get('id', '')} stored."
         if data.get("watch"):
             msg += f" watching (interval {data['watch']['interval']})"
-        elif data.get("unwatch"):
-            msg += " watch removed."
         typer.echo(msg)
 
 

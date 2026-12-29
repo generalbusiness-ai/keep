@@ -53,7 +53,11 @@ keep put ./notes/ -r --watch -x "*.log"    # With exclude patterns
 keep put https://example.com/doc --watch   # Watch a URL for changes
 ```
 
-Watches persist across sessions — the daemon polls for changes in the background. Use `keep daemon` to see active watches. Excludes are captured at watch-creation time.
+A plain directory import runs once. It can queue Git history without registering a watch. Only `--watch` starts ongoing polling. Use `keep daemon --list` to see active watches.
+
+Run `keep put ./notes/ --unwatch` to stop polling without importing the files again. This works even after the folder is empty or missing. Keep preserves the notes already imported.
+
+The `max_dir_files` setting under `[store]` in `keep.toml` limits each directory import to 1,000 files by default. Excluded files do not count toward the limit. If a watched folder exceeds it, Keep logs an error and retries at the next interval.
 
 For git repositories, directory watches also track the resolved `HEAD` commit. That means commit-only events such as empty commits, checkouts, branch switches, resets, and rebases can trigger reprocessing even when no watched file changed. Tag-only git changes are still not watched.
 

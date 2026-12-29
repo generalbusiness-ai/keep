@@ -528,6 +528,7 @@ def _git_visible_files(
         return []
 
     files = []
+    root = directory.resolve()
     for relpath in raw.split("\0"):
         if not relpath:
             continue
@@ -535,16 +536,17 @@ def _git_visible_files(
         parts = relpath.split("/")
         if any(p.startswith(".") for p in parts):
             continue
-        entry = (directory / relpath).resolve()
-        # Scope to directory
-        if not str(entry).startswith(str(directory.resolve())):
+        # Resolving a tracked link first makes it indistinguishable from
+        # its target. Check the original path, including any linked parent.
+        entry = root / relpath
+        if not entry.is_relative_to(root) or entry.is_symlink():
             continue
         # Apply recurse constraint: without -r, only top-level files
         if not recurse and len(parts) > 1:
             continue
-        if entry.is_symlink() or not entry.is_file():
+        if not entry.is_file() or entry.resolve() != entry:
             continue
-        if _has_nested_git_boundary(entry, directory):
+        if _has_nested_git_boundary(entry, root):
             continue
         # Apply user-specified exclude patterns against relative path
         if exclude and any(fnmatch.fnmatch(relpath, pat) for pat in exclude):
@@ -591,7 +593,7 @@ def _list_directory_files(
                 if name.startswith("."):
                     continue
                 entry = root_path / name
-                if entry.is_symlink():
+                if entry.is_symlink() or not entry.is_file():
                     continue
                 if exclude:
                     relpath = str(entry.relative_to(directory))
@@ -604,7 +606,7 @@ def _list_directory_files(
                 continue
             if entry.is_symlink():
                 continue
-            if entry.is_dir():
+            if not entry.is_file():
                 continue
             if exclude and any(fnmatch.fnmatch(entry.name, pat) for pat in exclude):
                 continue

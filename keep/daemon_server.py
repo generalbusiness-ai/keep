@@ -633,11 +633,23 @@ class DaemonRequestHandler(BaseHTTPRequestHandler):
         enqueue_git = req.enqueue_git
         watch_kind = req.watch_kind
 
-        # Directory watches do not correspond to a single document: the CLI
-        # walked the directory and posted each child file individually before
-        # this request. Skip flow_put_item entirely and go straight to watch
-        # registration, otherwise the put would blow up on "Not a file".
-        if (watch or unwatch or enqueue_git) and watch_kind == "directory":
+        if unwatch:
+            if watch or enqueue_git:
+                raise ValueError("Cannot combine unwatch with watch or Git ingestion")
+            source = req.uri or req.id or ""
+            if not source:
+                raise ValueError("Removing a watch requires a source")
+            # Directories use bare paths and files use URIs. A deleted source
+            # can no longer tell the client which representation was stored.
+            removed = remove_watch(self.keeper, source)
+            if not removed and source.startswith("file://"):
+                removed = remove_watch(self.keeper, file_uri_to_path(source))
+            self._json(200, {"unwatch": removed})
+            return
+
+        # The client has already submitted each child note. A request for
+        # initial Git history alone must never create or update a watch.
+        if (watch or enqueue_git) and watch_kind == "directory":
             # Directory watch entries store a bare filesystem path, not a URI.
             raw_uri = req.uri or ""
             source = file_uri_to_path(raw_uri) if raw_uri.startswith("file://") else raw_uri
@@ -645,9 +657,7 @@ class DaemonRequestHandler(BaseHTTPRequestHandler):
                 self._json(400, {"error": "directory watch requires a uri"})
                 return
             resp: dict = {}
-            if unwatch:
-                resp["unwatch"] = remove_watch(self.keeper, source)
-            else:
+            if watch:
                 entry = add_watch(
                     self.keeper, source, watch_kind,
                     tags=req.tags or {},
@@ -657,7 +667,7 @@ class DaemonRequestHandler(BaseHTTPRequestHandler):
                     max_watches=self.keeper.config.max_watches,
                 )
                 resp["watch"] = {"source": entry.source, "interval": entry.interval}
-            if enqueue_git and not unwatch:
+            if enqueue_git:
                 roots = enqueue_git_ingest_for_directory(
                     self.keeper,
                     Path(source),
@@ -681,22 +691,14 @@ class DaemonRequestHandler(BaseHTTPRequestHandler):
         )
         resp = _item_to_dict(item)
 
-        # Watch management (after successful put) — file and url kinds only
-        if watch or unwatch:
-            source = req.uri or item.id
-            if unwatch:
-                removed = remove_watch(self.keeper, source)
-                resp["unwatch"] = removed
-            else:
-                entry = add_watch(
-                    self.keeper, source, watch_kind,
-                    tags=req.tags or {},
-                    recurse=req.recurse,
-                    exclude=req.exclude,
-                    interval=req.interval,
-                    max_watches=self.keeper.config.max_watches,
-                )
-                resp["watch"] = {"source": entry.source, "interval": entry.interval}
+        # Register file and URL watches only after the initial put succeeds.
+        if watch:
+            entry = add_watch(
+                self.keeper, req.uri or item.id, watch_kind,
+                tags=req.tags or {}, recurse=req.recurse, exclude=req.exclude,
+                interval=req.interval, max_watches=self.keeper.config.max_watches,
+            )
+            resp["watch"] = {"source": entry.source, "interval": entry.interval}
 
         self._json(200, resp)
 

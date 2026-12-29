@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -251,6 +251,14 @@ def _upsert_watches_doc(ds: Any, doc_id: str, entries: list[dict], now_ts: str) 
 # CRUD
 # ---------------------------------------------------------------------------
 
+def _same_source(entry: WatchEntry, source: str) -> bool:
+    """Accept both escaped file URIs and paths saved by older clients."""
+    return entry.source == source or (
+        entry.kind == "file" and source.startswith("file://")
+        and file_uri_to_path(entry.source) == file_uri_to_path(source)
+    )
+
+
 def add_watch(
     keeper: Keeper,
     source: str,
@@ -276,7 +284,7 @@ def add_watch(
 
     # Update existing watch if source already tracked
     for e in entries:
-        if e.source == source:
+        if _same_source(e, source):
             updated = False
             if interval != _DEFAULT_INTERVAL and e.interval != interval:
                 e.interval = interval
@@ -332,7 +340,7 @@ def remove_watch(keeper: Keeper, source: str) -> bool:
     """Remove a watch by source. Returns True if found."""
     entries = load_watches(keeper)
     before = len(entries)
-    entries = [e for e in entries if e.source != source]
+    entries = [e for e in entries if not _same_source(e, source)]
     if len(entries) == before:
         return False
     save_watches(keeper, entries)
@@ -762,7 +770,7 @@ def poll_watches(keeper: Keeper) -> dict[str, int]:
     stats = {"checked": 0, "changed": 0, "stale": 0, "errors": 0}
     dirty = False
 
-    for entry in entries:
+    for index, entry in enumerate(entries):
         if entry.stale:
             stats["stale"] += 1
             continue
@@ -770,6 +778,9 @@ def poll_watches(keeper: Keeper) -> dict[str, int]:
             continue
 
         stats["checked"] += 1
+        # A failed import must not advance the saved fingerprint. Retry
+        # after the normal interval even if the files are unchanged.
+        previous = replace(entry, last_checked=now_ts)
         changed = False
 
         try:
@@ -792,6 +803,7 @@ def poll_watches(keeper: Keeper) -> dict[str, int]:
             try:
                 _reput_source(keeper, entry)
             except Exception as e:
+                entries[index] = previous
                 logger.warning("Watch re-put failed for %s: %s", entry.source, e)
                 stats["errors"] += 1
 
@@ -813,19 +825,24 @@ def _reput_source(keeper: Keeper, entry: WatchEntry) -> None:
         # Walk the directory but let keep's mtime fast-path skip unchanged
         # files. The walk-hash told us *something* changed; individual file
         # mtimes narrow the blast radius without force=True.
-        from .utils import _list_directory_files
-        from .ignore import merge_excludes
         directory = Path(entry.source)
         combined = merge_excludes(keeper._load_ignore_patterns(), entry.exclude or None)
         files = _list_directory_files(
             directory, recurse=entry.recurse, exclude=combined or None,
         )
+        limit = keeper.config.max_dir_files
+        if len(files) > limit:
+            raise ValueError(f"directory has {len(files)} files (max {limit})")
+        errors = 0
         for fpath in files:
-            file_uri = f"file://{fpath}"
+            file_uri = fpath.as_uri()
             try:
                 keeper.put(uri=file_uri, tags=tags)
             except Exception as e:
                 logger.warning("Watch re-put failed for %s: %s", file_uri, e)
+                errors += 1
+        if errors:
+            raise RuntimeError(f"Could not update {errors} watched files")
         enqueue_git_ingest_for_files(keeper, files)
 
     elif entry.kind == "url":
