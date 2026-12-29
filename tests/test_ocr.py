@@ -168,23 +168,36 @@ class TestPdfTextExtraction:
         assert doc.metadata["_ocr_pages"] == [0]
         assert "pending OCR" in doc.content
 
-    def test_fetch_no_ocr_pages_for_text_pdf(self, tmp_path):
-        """Text-layer PDF has no _ocr_pages in metadata."""
+    @pytest.mark.parametrize("blank", [False, True], ids=["text-only", "mixed"])
+    def test_only_blank_pdf_pages_need_ocr(self, tmp_path, blank, local_project):
+        """Build a real text layer and request OCR only for an optional blank page."""
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
         from keep.providers.documents import FileDocumentProvider
 
-        provider = FileDocumentProvider()
-
-        try:
-            from pypdf import PdfWriter
-            from pypdf.generic import NameObject, ArrayObject, DictionaryObject
-        except ImportError:
-            pytest.skip("pypdf not available")
-
-        # Create a PDF with actual text content using reportlab or raw PDF ops
-        # For simplicity, use a blank page (which has no text) — but this
-        # actually tests the blank path. For a proper text PDF test we'd need
-        # reportlab. Skip this specific assertion if we can't create text PDFs.
-        pytest.skip("Creating PDFs with text layers requires reportlab")
+        writer = PdfWriter()
+        page = writer.add_blank_page(width=600, height=800)
+        font = DictionaryObject(
+            {
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            }
+        )
+        page[NameObject("/Resources")] = DictionaryObject(
+            {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font})}
+        )
+        text = DecodedStreamObject()
+        text.set_data(b"BT /F1 12 Tf 36 740 Td 18 TL " + b"(This page has a clear line of text.) Tj T* " * 10 + b"ET")
+        page[NameObject("/Contents")] = text
+        if blank:
+            writer.add_blank_page(width=600, height=800)
+        pdf = tmp_path / "text-layer.pdf"
+        writer.write(pdf)
+        doc = FileDocumentProvider().fetch(str(pdf))
+        assert "clear line" in doc.content
+        assert doc.metadata.get("_ocr_pages", []) == ([1] if blank else [])
 
 
 # ---------------------------------------------------------------------------
