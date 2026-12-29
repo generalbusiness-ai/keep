@@ -6152,6 +6152,8 @@ class Keeper(ProviderLifecycleMixin, BackgroundProcessingMixin, SearchAugmentati
                 created_at=now,
             )
             self._document_store.upsert_single_part(doc_coll, id, part)
+            # Invalidate even if embedding is disabled or fails below.
+            self._context_cache.parts.on_write(id, part_tags)
 
             if summary and embed is not None:
                 embedding = embed.embed(summary)

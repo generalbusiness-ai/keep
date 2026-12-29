@@ -192,3 +192,69 @@ def test_concurrent_edit_cannot_be_erased_by_undo(keeper, monkeypatch, has_histo
     assert keeper.get("editing").summary == "newer"
     assert keeper.get_version("editing", 1).summary == "first"
     assert keeper._store.get(keeper._resolve_chroma_collection(), "editing").summary == "newer"
+
+
+@pytest.mark.parametrize("options, retained", [
+    ({}, 0), ({"delete_versions": True}, 0), ({"delete_versions": False}, 2),
+])
+def test_delete_state_matches_api_default_and_explicit_choice(keeper, options, retained):
+    seed_versions(keeper)
+    result = keeper.run_flow("delete", params={"id": "entry", **options})
+    assert result.bindings["result"] == {"deleted": "entry"}
+    assert keeper.get("entry") is None
+    assert len(keeper.list_versions("entry")) == retained
+
+
+@pytest.mark.parametrize("flag", ["false", 0, None])
+def test_delete_state_rejects_ambiguous_history_flag(keeper, flag):
+    seed_versions(keeper)
+    result = keeper.run_flow("delete", params={"id": "entry", "delete_versions": flag})
+    assert "error" in result.bindings["result"]
+    assert keeper.get("entry").summary == "three"
+    assert len(keeper.list_versions("entry")) == 2
+
+
+def test_task_actions_report_the_actual_history_change(keeper):
+    from keep.actions import get_action
+    from keep.task_workflows import _KeeperActionContext
+
+    seed_versions(keeper)
+    context = _KeeperActionContext(keeper, collection="default")
+    result = get_action("undo").run({"id": "entry"}, context)
+    assert result["reverted"] and keeper.get("entry").summary == "two"
+    assert get_action("delete").run({"id": "entry"}, context) == {"deleted": "entry"}
+    assert not keeper.list_versions("entry")
+    assert get_action("delete").run({"id": "entry"}, context) == {"deleted": False}
+
+
+def test_part_replacement_only_deletes_exact_parent(keeper):
+    from keep.task_workflows import _apply_mutations
+
+    for note_id in ("a", "app"):
+        keeper.put("main", id=note_id)
+        keeper._append_incremental_parts(note_id, "default", [{"summary": note_id}])
+    _apply_mutations(keeper, "default", {"mutations": [{"op": "delete_prefix", "prefix": "app@p"}]})
+    assert keeper.get_part("a", 1).summary == "a"
+    assert keeper.get_part("app", 1) is None
+    vec = keeper._resolve_chroma_collection()
+    assert keeper._store.get(vec, "a@p1").summary == "a"
+    assert keeper._store.get(vec, "app@p1") is None
+
+
+def test_part_cache_follows_incremental_and_background_analysis(keeper):
+    from keep.task_workflows import _apply_mutations
+
+    note_id = "sam@project.example"
+    keeper.put("main", id=note_id)
+    params = {"prefix": f"{note_id}@p"}
+    cache = keeper._context_cache
+    cache.store("find", params, {"results": []})
+    keeper._append_incremental_parts(note_id, "default", [{"summary": "first"}])
+    assert cache.check("find", params, None) is None
+    for change in [
+        {"op": "put_item", "id": f"{note_id}@p2", "summary": "second"},
+        {"op": "delete_prefix", "prefix": f"{note_id}@p"},
+    ]:
+        cache.store("find", params, {"results": [{"id": f"{note_id}@p1"}]})
+        _apply_mutations(keeper, "default", {"mutations": [change]})
+        assert cache.check("find", params, None) is None

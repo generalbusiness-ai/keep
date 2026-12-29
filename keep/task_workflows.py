@@ -122,8 +122,11 @@ class _KeeperActionContext:
             remove_values=remove_values,
         )
 
-    def delete(self, id: str, *, delete_versions: bool = True) -> None:
-        self._keeper._delete_direct(id, delete_versions=delete_versions)
+    def undo(self, id: str) -> dict[str, Any]:
+        return self._keeper._undo_direct(id)
+
+    def delete(self, id: str, *, delete_versions: bool = True) -> bool:
+        return self._keeper._delete_direct(id, delete_versions=delete_versions)
 
     def find(
         self,
@@ -373,6 +376,7 @@ def _apply_mutations(
                     created_at=utc_now(),
                 )
                 keeper._document_store.upsert_single_part(collection, base_id, part)
+                keeper._context_cache.parts.on_write(item_id, part.tags)
                 head = keeper._document_store.get(collection, base_id)
                 if head and excludes_embeddings(head.tags):
                     continue
@@ -430,8 +434,14 @@ def _apply_mutations(
         elif op == "delete_prefix":
             prefix = str(mut["prefix"])
             chroma_coll = keeper._resolve_chroma_collection()
-            keeper._store.delete_parts(chroma_coll, prefix.rstrip("@p"))
-            keeper._document_store.delete_parts(collection, prefix.rstrip("@p"))
+            # rstrip treats "@p" as a character set and turns app@p into
+            # a, deleting an unrelated note's parts during reanalysis.
+            if not prefix.endswith("@p") or not prefix[:-2]:
+                raise ValueError("Expected a note ID followed by @p")
+            base_id = prefix.removesuffix("@p")
+            keeper._store.delete_parts(chroma_coll, base_id)
+            keeper._document_store.delete_parts(collection, base_id)
+            keeper._context_cache.parts.on_delete(base_id)
 
         else:
             logger.warning("Unknown mutation op: %r", op)

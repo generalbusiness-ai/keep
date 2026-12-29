@@ -222,7 +222,7 @@ Permanently delete a note and, by default, its version history.
 | `id` | str | required | Note to delete |
 | `delete_versions` | bool | true | Remove all archived versions |
 
-The result contains the deleted ID or `{"deleted": false}` if the note was absent.
+The result contains the deleted ID or `{"deleted": false}` if the note was absent. A non-boolean `delete_versions` value produces an error and leaves the note intact.
 
 ## Processing actions
 

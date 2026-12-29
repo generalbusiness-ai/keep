@@ -29,6 +29,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Protocol
 
+from .const import STATE_DELETE
 from .recovery import run_with_document_store_recovery
 from .result_stats import enrich_find_output
 from .state_doc import AsyncActionEncountered, StateDoc, SubflowExecutionError, evaluate_state_doc
@@ -344,6 +345,11 @@ def run_flow(
 
             # Build evaluation context
             eval_ctx = _build_eval_context(current_params, budget=budget, tick=ticks)
+            if current_state.removeprefix(".state/") == STATE_DELETE:
+                # Apply the delete flow's default before template expansion.
+                # Otherwise an omitted flag and an explicit null both become
+                # None, losing the difference between a default and bad input.
+                eval_ctx["params"].setdefault("delete_versions", True)
 
             # Evaluate state doc
             try:

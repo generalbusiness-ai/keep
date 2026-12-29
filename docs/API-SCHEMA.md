@@ -278,7 +278,9 @@ An invalid selector or a missing note produces an error.
 Permanently delete a note and its versions with
 `keep_flow(state="delete", params={"id": "journal"})`. The result binding
 contains the removed ID in `deleted`, or `false` if the note was absent.
-Inspect the binding for errors before reporting success.
+Pass `"delete_versions": false` to keep archived versions. This parameter
+accepts only a JSON boolean. Inspect the binding for errors before reporting
+success.
 
 ---
 

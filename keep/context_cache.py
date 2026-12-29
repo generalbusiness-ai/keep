@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .actions import item_to_result
-from .types import casefold_tags, is_part_id, is_system_id, tag_values
+from .types import casefold_tags, is_part_id, is_system_id, parse_part_id, tag_values
 
 logger = logging.getLogger(__name__)
 
@@ -352,7 +352,8 @@ class PartsCache:
 
     def on_write(self, item_id: str, tags: dict[str, Any]) -> int:
         with self._lock:
-            base = item_id.split("@p")[0] if is_part_id(item_id) else item_id
+            # A parent ID can itself contain "@p", as in sam@project.example.
+            base = parse_part_id(item_id)[0] if is_part_id(item_id) else item_id
             evicted = 0
             to_del = [k for k, e in self._entries.items() if e.item_id == base]
             for k in to_del:

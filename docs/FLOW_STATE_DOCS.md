@@ -25,7 +25,8 @@ The bundled set:
 | `.state/query-explore` | `match: sequence` | sync | Wider exploratory search |
 | `.state/put` | wrapper | sync | Wraps `put` action |
 | `.state/tag` | wrapper | sync | Wraps `tag` action |
-| `.state/delete` | wrapper | sync | Wraps `delete` action |
+| `.state/undo` | wrapper | sync | Removes one version of a note |
+| `.state/delete` | wrapper | sync | Deletes a note and, by default, its history |
 | `.state/move` | wrapper | sync | Wraps `move` action |
 | `.state/stats` | wrapper | sync | Store profiling for query planning |
 | `.state/review-supernodes` | `match: sequence` | background | Supernode factsheet review |
@@ -320,11 +321,19 @@ original params.
 **Action:** `tag` — applies explicit tags to one or more items.
 **Output:** `{"count": N, "ids": [...]}`
 
+### .state/undo
+
+Pass an `id` to undo the latest edit. If no version remains, Keep removes the note.
+Use a selector such as `journal@V{1}` to remove just the previous archived version.
+The `result` binding includes the ID in `deleted` and a boolean `reverted`.
+
 ### .state/delete
 
-**Params:** `id`
-**Action:** `delete` — permanently removes an item.
-**Output:** `{"deleted": "id"}`
+Pass an `id` to remove the note and its entire history. Set `delete_versions`
+to the boolean `false` to keep the archived versions. Strings, numbers and
+explicit nulls are rejected. The `result` binding contains the ID in
+`deleted`, or `false` for a missing note. Check for an `error` before
+reporting success.
 
 ### .state/move
 
